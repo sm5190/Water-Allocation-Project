@@ -1,0 +1,95 @@
+# ---------------------------------------------------------------------------
+# Secrets and credentials (never commit; never read in automation)
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+.secrets/
+secrets/
+credentials/
+# Google OAuth client secrets, tokens and service accounts
+google-client.json
+google-token.json
+client_secret*.json
+credentials*.json
+service-account*.json
+token*.json
+*.token
+# API keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# ---------------------------------------------------------------------------
+# Python environments, caches and build output
+# ---------------------------------------------------------------------------
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# ---------------------------------------------------------------------------
+# Research data, downloaded documents and generated outputs
+# ---------------------------------------------------------------------------
+/data/
+/out/
+/outputs/
+/staging/
+/exports/
+/downloads/
+/backups/
+operational/
+# Workbook exports and spreadsheets are research data by default.
+*.csv
+*.xlsx
+*.xlsm
+*.xls
+*.ods
+# Approved CSV templates and the synthetic kit fixture are trackable.
+!water-allocation-context/design/templates/*.csv
+!water-allocation-context/design/SyntheticRules.csv
+# Synthetic test fixtures (if ever stored as files) are trackable.
+!tests/fixtures/**
+
+# Private research resources: methodology PDFs, handoff notes, original images
+water-allocation-context/sources/
+water-allocation-context/design/methods/
+*.pdf
+
+# ---------------------------------------------------------------------------
+# Logs, temporary files and local databases
+# ---------------------------------------------------------------------------
+/logs/
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+.DS_Store
+Thumbs.db
+*.local.*
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+pgdata/
+
+# ---------------------------------------------------------------------------
+# Local tool settings
+# ---------------------------------------------------------------------------
+.claude/settings.local.json
+.vscode/
+.idea/

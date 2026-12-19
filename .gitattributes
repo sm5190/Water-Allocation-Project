@@ -1,0 +1,4 @@
+# Preserve exact bytes (line endings, encodings) of CSV contracts, fixtures and reference material.
+*.csv -text
+*.json -text
+water-allocation-context/** -text

@@ -1,0 +1,731 @@
+openapi: 3.1.0
+info:
+  title: Water allocation research API
+  version: 1.0.0
+servers:
+- url: /v1
+security:
+- bearer: []
+paths:
+  /assignments:
+    post:
+      operationId: createAssignment
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Resource'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Assignment'
+  /assignments/{id}/runs:
+    post:
+      operationId: startRun
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '202':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Resource'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Start'
+  /runs/{id}:
+    get:
+      operationId: getRun
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /runs/{id}/commands:
+    post:
+      operationId: commandRun
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '202':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Resource'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Command'
+  /runs/{id}/repository:
+    post:
+      operationId: submitRepository
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '202':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Resource'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Repository'
+  /runs/{id}/items:
+    get:
+      operationId: listItems
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: kind
+        in: query
+        required: true
+        schema:
+          type: string
+          enum:
+          - lead
+          - version
+          - status
+          - rule
+          - issue
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 50
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Page'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /items/{id}:
+    get:
+      operationId: getItem
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /items/{id}/decisions:
+    post:
+      operationId: recordDecision
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Resource'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Decision'
+  /runs/{id}/closeout:
+    post:
+      operationId: closeRun
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Closeout'
+  /runs/{id}/releases:
+    post:
+      operationId: publishRelease
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '202':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Resource'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Freeze'
+  /releases/{id}:
+    get:
+      operationId: getRelease
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Release'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+  schemas:
+    Error:
+      type: object
+      properties:
+        code:
+          type: string
+          minLength: 1
+        message:
+          type: string
+          minLength: 1
+        trace_id:
+          type: string
+          minLength: 1
+        details:
+          type: object
+          additionalProperties: true
+      required:
+      - code
+      - message
+      - trace_id
+      - details
+      additionalProperties: false
+    Resource:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        revision:
+          type: integer
+          minimum: 0
+        state:
+          type: string
+          minLength: 1
+      required:
+      - id
+      - revision
+      - state
+      additionalProperties: false
+    Run:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        revision:
+          type: integer
+          minimum: 0
+        state:
+          type: string
+          minLength: 1
+        stage:
+          type: string
+          minLength: 1
+        pending:
+          type: integer
+          minimum: 0
+        spent_cents:
+          type: integer
+          minimum: 0
+        issues:
+          type: array
+          items:
+            type: string
+            minLength: 1
+      required:
+      - id
+      - revision
+      - state
+      - stage
+      - pending
+      - spent_cents
+      - issues
+      additionalProperties: false
+    Assignment:
+      type: object
+      properties:
+        campaign:
+          type: string
+          minLength: 1
+        country:
+          type: string
+          minLength: 1
+        jurisdiction:
+          type: string
+          minLength: 1
+        owner_id:
+          type: string
+          minLength: 1
+        languages:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          minItems: 1
+      required:
+      - campaign
+      - country
+      - jurisdiction
+      - owner_id
+      - languages
+      additionalProperties: false
+    Start:
+      type: object
+      properties:
+        collection_date:
+          type: string
+          format: date
+        budget_usd_cents:
+          type: integer
+          minimum: 0
+        prompt_bundle:
+          type: string
+          minLength: 1
+      required:
+      - collection_date
+      - budget_usd_cents
+      - prompt_bundle
+      additionalProperties: false
+    Command:
+      type: object
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+        action:
+          type: string
+          enum:
+          - pause
+          - resume
+          - cancel
+          - retry
+        reason:
+          type: string
+          minLength: 1
+      required:
+      - expected_revision
+      - action
+      - reason
+      additionalProperties: false
+    Repository:
+      type: object
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+        checked_on:
+          type: string
+          format: date
+        sections:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          minItems: 1
+        raw_receipt_id:
+          type: string
+          minLength: 1
+        records:
+          type: array
+          items:
+            type: object
+            properties:
+              title:
+                type: string
+                minLength: 1
+              url:
+                type: string
+                format: uri
+              metadata:
+                type: object
+                additionalProperties: true
+            required:
+            - title
+            - url
+            - metadata
+            additionalProperties: false
+      required:
+      - expected_revision
+      - checked_on
+      - sections
+      - raw_receipt_id
+      - records
+      additionalProperties: false
+    Item:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        revision:
+          type: integer
+          minimum: 0
+        state:
+          type: string
+          minLength: 1
+        kind:
+          type: string
+          minLength: 1
+        fields:
+          type: object
+          additionalProperties: true
+        evidence:
+          type: array
+          items:
+            type: object
+            properties:
+              artifact_id:
+                type: string
+                minLength: 1
+              locator:
+                type: string
+                minLength: 1
+              url:
+                type: string
+                format: uri
+            required:
+            - artifact_id
+            - locator
+            - url
+            additionalProperties: false
+      required:
+      - id
+      - revision
+      - state
+      - kind
+      - fields
+      - evidence
+      additionalProperties: false
+    Page:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Resource'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+      required:
+      - items
+      - next_cursor
+      additionalProperties: false
+    Decision:
+      type: object
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+        action:
+          type: string
+          enum:
+          - assess
+          - correct
+          - verify
+          - verify_flagged
+          - reject
+          - resolve
+        reason:
+          type: string
+          minLength: 1
+        changes:
+          type: object
+          additionalProperties: true
+        evidence_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+      required:
+      - expected_revision
+      - action
+      - reason
+      - changes
+      - evidence_ids
+      additionalProperties: false
+    Closeout:
+      type: object
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+        qa_complete:
+          type: boolean
+        search_minutes:
+          type: integer
+          minimum: 0
+        chat_link:
+          type: string
+          format: uri
+        link_updated:
+          type: string
+          format: date
+        issue_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+      required:
+      - expected_revision
+      - qa_complete
+      - search_minutes
+      - chat_link
+      - link_updated
+      - issue_ids
+      additionalProperties: false
+    Freeze:
+      type: object
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+        workbook_id:
+          type: string
+          minLength: 1
+      required:
+      - expected_revision
+      - workbook_id
+      additionalProperties: false
+    Release:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        revision:
+          type: integer
+          minimum: 0
+        state:
+          type: string
+          minLength: 1
+        artifacts:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+                minLength: 1
+              rows:
+                type: integer
+                minimum: 0
+              drive_id:
+                type: string
+                minLength: 1
+              sha256:
+                type: string
+                pattern: ^[0-9a-f]{64}$
+            required:
+            - name
+            - rows
+            - drive_id
+            - sha256
+            additionalProperties: false
+      required:
+      - id
+      - revision
+      - state
+      - artifacts
+      additionalProperties: false
