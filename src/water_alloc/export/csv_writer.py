@@ -25,6 +25,7 @@ from water_alloc.contracts.validation import (
     is_signed_numeric,
     validate_record,
 )
+from water_alloc.export.publish import publish_files
 
 BOM = "\ufeff"
 
@@ -153,24 +154,19 @@ def export_records(
     return data, report
 
 
-def write_export(path: Path, data: bytes, report: dict[str, Any]) -> Path:
-    """Write the CSV and its report; returns the report path.
+def report_path_for(path: Path) -> Path:
+    return path.with_name(path.name + ".report.json")
 
-    Both are fully written to temporary files first, so a failure leaves any
-    existing export untouched.
+
+def write_export(path: Path, data: bytes, report: dict[str, Any]) -> Path:
+    """Publish the CSV and its report as a recoverable pair; returns the report path.
+
+    See ``water_alloc.export.publish``: if either replacement fails, the
+    previous pair is restored (or removed if it did not exist) and
+    PublicationError is raised. This is not an atomic multi-file transaction.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    report_path = path.with_name(path.name + ".report.json")
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary_report = report_path.with_name(f".{report_path.name}.tmp")
-    try:
-        temporary.write_bytes(data)
-        temporary_report.write_bytes(pretty_json(report).encode("utf-8"))
-        temporary.replace(path)
-        temporary_report.replace(report_path)
-    finally:
-        for leftover in (temporary, temporary_report):
-            leftover.unlink(missing_ok=True)
+    report_path = report_path_for(path)
+    publish_files([(path, data), (report_path, pretty_json(report).encode("utf-8"))])
     return report_path
 
 

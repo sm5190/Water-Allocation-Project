@@ -20,6 +20,7 @@ from water_alloc.export.csv_writer import (
     select_records,
     write_export,
 )
+from water_alloc.export.publish import publish_files
 from water_alloc.legacy_import.pipeline import (
     PipelineError,
     run_import,
@@ -168,9 +169,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 new.batch_id,
             )
             args.out.parent.mkdir(parents=True, exist_ok=True)
-            temporary = args.out.with_name(f".{args.out.name}.tmp")
-            temporary.write_bytes(pretty_json(result).encode("utf-8"))
-            temporary.replace(args.out)
+            publish_files([(args.out, pretty_json(result).encode("utf-8"))])
             _emit({"out": str(args.out), "summary": result["summary"]})
             return 0
     except (
@@ -178,7 +177,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         EncodingRejectedError,
         KindMismatchError,
         UnknownSheetError,
-        OSError,
+        OSError,  # includes PublicationError and RollbackError
     ) as exc:
         print(f"walloc: error: {exc}", file=sys.stderr)
         return 2
