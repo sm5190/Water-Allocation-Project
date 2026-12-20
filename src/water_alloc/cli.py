@@ -1,0 +1,190 @@
+"""`walloc` command line.
+
+Exit codes: 0 success, 1 validation failed or export blocked, 2 usage/input error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from water_alloc.canonical import pretty_json
+from water_alloc.contracts.model import Kind
+from water_alloc.export.csv_writer import (
+    AbsentDatasetError,
+    ExportBlockedError,
+    KindMismatchError,
+    UnknownSheetError,
+    export_selection,
+    select_for_export,
+    write_export,
+)
+from water_alloc.export.publish import publish_files
+from water_alloc.legacy_import.pipeline import (
+    PipelineError,
+    run_import,
+    validate_file,
+    verify_staging,
+)
+from water_alloc.legacy_import.reader import EncodingRejectedError, normalize_encoding_name
+from water_alloc.legacy_import.reconcile import reconcile
+from water_alloc.legacy_import.stager import InputSpec
+
+KINDS = [kind.value for kind in Kind]
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="walloc", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    imp = sub.add_parser("import", help="stage legacy workbook CSV exports (offline)")
+    imp.add_argument(
+        "--input",
+        nargs=3,
+        action="append",
+        required=True,
+        metavar=("KIND", "SHEET", "PATH"),
+        help=f"KIND is one of {KINDS}; SHEET is the workbook sheet name; repeatable",
+    )
+    imp.add_argument(
+        "--encoding",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("SHEET", "ENCODING"),
+        help="per-sheet encoding: auto (default: BOM or strict UTF-8), utf-8, utf-8-sig, cp1252",
+    )
+    imp.add_argument(
+        "--date-format",
+        metavar="FORMAT",
+        help="declared legacy date format for every input, e.g. %%m/%%d/%%Y (default: ISO only)",
+    )
+    imp.add_argument(
+        "--sheet-date-format",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("SHEET", "FORMAT"),
+        help="per-sheet legacy date format; overrides --date-format",
+    )
+    imp.add_argument("--out", required=True, type=Path, help="output directory")
+    imp.add_argument("--overwrite", action="store_true", help="replace a different batch in --out")
+
+    val = sub.add_parser("validate", help="strict validation of a newly generated export")
+    val.add_argument("--kind", required=True, choices=KINDS)
+    val.add_argument("--encoding", default="auto")
+    val.add_argument("path", type=Path)
+
+    exp = sub.add_parser("export", help="deterministic CSV export from a staging directory")
+    exp.add_argument("--staging", required=True, type=Path)
+    exp.add_argument("--kind", required=True, choices=KINDS)
+    exp.add_argument("--sheet", help="export one sheet only")
+    exp.add_argument("--out", required=True, type=Path)
+    exp.add_argument(
+        "--legacy-snapshot",
+        action="store_true",
+        help="export staged legacy rows as-is without the strict gate (report still written)",
+    )
+    exp.add_argument("--bom", action="store_true", help="prefix a UTF-8 byte order mark")
+
+    rec = sub.add_parser("reconcile", help="propose matches between two import outputs")
+    rec.add_argument("--old", required=True, type=Path)
+    rec.add_argument("--new", required=True, type=Path)
+    rec.add_argument("--out", required=True, type=Path)
+    return parser
+
+
+def _emit(value: object) -> None:
+    """Write JSON as UTF-8 bytes regardless of the console code page."""
+    sys.stdout.flush()
+    sys.stdout.buffer.write(pretty_json(value).encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    raw_argv = list(sys.argv if argv is None else ["walloc", *argv])
+    try:
+        if args.command == "import":
+            encodings = {sheet: normalize_encoding_name(enc) for sheet, enc in args.encoding}
+            date_formats: dict[str, str] = dict(args.sheet_date_format)
+            specs: list[InputSpec] = []
+            for kind, sheet, path in args.input:
+                if kind not in KINDS:
+                    raise PipelineError(f"unknown kind {kind!r}; use one of {KINDS}")
+                specs.append(
+                    InputSpec(
+                        Kind(kind),
+                        sheet,
+                        Path(path),
+                        encodings.get(sheet, "auto"),
+                        date_formats.get(sheet, args.date_format),
+                    )
+                )
+            sheets = {spec.sheet for spec in specs}
+            for option, named in (("--encoding", encodings), ("--sheet-date-format", date_formats)):
+                unknown = sorted(set(named) - sheets)
+                if unknown:
+                    raise PipelineError(f"{option} names unknown sheets: {unknown}")
+            outcome = run_import(specs, args.out, raw_argv, overwrite=args.overwrite)
+            _emit(
+                {
+                    "import_batch_id": outcome.batch_id,
+                    "status": outcome.status,
+                    "out": str(outcome.out_dir),
+                    "counts": outcome.counts,
+                    "rejected_inputs": outcome.rejected_inputs,
+                }
+            )
+            return 0
+        if args.command == "validate":
+            report = validate_file(Kind(args.kind), args.path, args.encoding)
+            _emit(report)
+            return 0 if report["valid"] else 1
+        if args.command == "export":
+            snapshot = verify_staging(args.staging)
+            selection = select_for_export(
+                snapshot.staged, snapshot.quarantined, Kind(args.kind), args.sheet, snapshot.sheets
+            )
+            try:
+                data, report = export_selection(
+                    selection, legacy_snapshot=args.legacy_snapshot, bom=args.bom
+                )
+            except ExportBlockedError as exc:
+                _emit({"error": str(exc), **exc.report})
+                return 1
+            if args.sheet is not None:
+                report["sheet"] = args.sheet
+            report_path = write_export(args.out, data, report)
+            _emit({**report, "out": str(args.out), "report": str(report_path)})
+            return 0
+        if args.command == "reconcile":
+            old = verify_staging(args.old)
+            new = verify_staging(args.new)
+            result = reconcile(
+                old.staged + old.quarantined,
+                new.staged + new.quarantined,
+                old.batch_id,
+                new.batch_id,
+            )
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            publish_files([(args.out, pretty_json(result).encode("utf-8"))])
+            _emit({"out": str(args.out), "summary": result["summary"]})
+            return 0
+    except (
+        PipelineError,
+        EncodingRejectedError,
+        KindMismatchError,
+        UnknownSheetError,
+        AbsentDatasetError,
+        OSError,  # includes PublicationError and RollbackError
+    ) as exc:
+        print(f"walloc: error: {exc}", file=sys.stderr)
+        return 2
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,437 @@
+{
+  "contract_version": "m0.1",
+  "kit_reference": "water-allocation-context/design/contracts.json",
+  "kit_sections": [
+    "headers",
+    "allowed",
+    "additional_allowed_patterns"
+  ],
+  "headers": {
+    "RuleRegister": [
+      "Rule ID",
+      "Provision ID",
+      "Student Initials",
+      "Entry Date",
+      "Country",
+      "Jurisdiction Level",
+      "Area Name",
+      "Water Source",
+      "Source Document",
+      "Document Year",
+      "Rule Force / Status",
+      "Affected User / Use",
+      "Plain-Language Rule Description",
+      "Allocative Action",
+      "Allocative Value",
+      "Condition / Trigger",
+      "Periodicity",
+      "Exact Original-Language Evidence",
+      "Source File",
+      "Source Location",
+      "Source URL",
+      "Translation Status",
+      "Review Flag"
+    ],
+    "SearchLog": [
+      "Country",
+      "Assigned Jurisdiction",
+      "Student",
+      "AI Discovery Date",
+      "AI Product / Platform",
+      "Exact AI Model",
+      "Prompt Version",
+      "Final Discovery Chat Link",
+      "Chat Link Last Updated",
+      "AQUALEX/FAOLEX Cross-Check",
+      "Final AI Gap-Check Completed",
+      "Approximate Search Time (hours)",
+      "Important Unresolved Source Issue",
+      "Unresolved Source Issue Type",
+      "Unresolved Source Issue Notes",
+      "Country Search Status"
+    ],
+    "HistoricalSourceLog": [
+      "Country",
+      "Exact Document Title",
+      "Issuing Authority",
+      "Document Year",
+      "Historical Status",
+      "Operative From",
+      "Operative To",
+      "Brief Allocation-Relevant Description",
+      "Source File",
+      "Source URL",
+      "Operative-Period Evidence / Notes"
+    ]
+  },
+  "allowed": {
+    "Jurisdiction Level": [
+      "National",
+      "State/Province",
+      "Inter-state/Inter-provincial",
+      "Basin/Sub-basin",
+      "Aquifer",
+      "District/Scheme/Command Area",
+      "Other"
+    ],
+    "Water Source": [
+      "Surface Water",
+      "Groundwater",
+      "Reservoir/Storage",
+      "Multiple/Conjunctive",
+      "Reclaimed/Desalinated",
+      "Other",
+      "Not stated"
+    ],
+    "Rule Force / Status": [
+      "Mandatory wording",
+      "Discretionary wording",
+      "Target/Guidance",
+      "Proposed/Draft",
+      "Unclear"
+    ],
+    "Periodicity": [
+      "Annual",
+      "Seasonal",
+      "Monthly",
+      "10-day",
+      "Temporary/Event-specific",
+      "Ongoing",
+      "Not stated",
+      "N/A"
+    ],
+    "Translation Status": [
+      "Original English",
+      "AI-assisted translation",
+      "Human-assisted translation",
+      "Unclear"
+    ],
+    "Review Flag": [
+      "Clear",
+      "Needs Review"
+    ],
+    "Country Search Status": [
+      "In Progress",
+      "Discovery Complete",
+      "Collection Complete"
+    ],
+    "Unresolved Source Issue Type": [
+      "None",
+      "Access",
+      "Source verification",
+      "Document version/status",
+      "Other"
+    ],
+    "Historical Status": [
+      "Superseded",
+      "Repealed",
+      "Expired",
+      "Historical status unclear"
+    ],
+    "AQUALEX/FAOLEX Cross-Check": [
+      "Yes",
+      "No"
+    ],
+    "Final AI Gap-Check Completed": [
+      "Yes",
+      "No"
+    ],
+    "Important Unresolved Source Issue": [
+      "Yes",
+      "No"
+    ]
+  },
+  "additional_allowed_patterns": {
+    "Periodicity": "^Other: \\S.*$"
+  },
+  "fields": {
+    "RuleRegister": {
+      "Rule ID": {
+        "type": "rule_id",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Provision ID": {
+        "type": "provision_id",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Student Initials": {
+        "type": "initials",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Entry Date": {
+        "type": "iso_date",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Country": {
+        "type": "country",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Jurisdiction Level": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Area Name": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Water Source": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Source Document": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Document Year": {
+        "type": "year_or_not_stated",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Rule Force / Status": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Affected User / Use": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Plain-Language Rule Description": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Allocative Action": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Allocative Value": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Condition / Trigger": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Periodicity": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Exact Original-Language Evidence": {
+        "type": "evidence",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Source File": {
+        "type": "source_file",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Source Location": {
+        "type": "source_location",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Source URL": {
+        "type": "url_or_not_stated",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Translation Status": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Review Flag": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      }
+    },
+    "SearchLog": {
+      "Country": {
+        "type": "country",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Assigned Jurisdiction": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Student": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "AI Discovery Date": {
+        "type": "iso_date",
+        "level": "conditional",
+        "legacy_blank": "warn"
+      },
+      "AI Product / Platform": {
+        "type": "text",
+        "level": "conditional",
+        "legacy_blank": "warn"
+      },
+      "Exact AI Model": {
+        "type": "text",
+        "level": "conditional",
+        "legacy_blank": "warn"
+      },
+      "Prompt Version": {
+        "type": "text",
+        "level": "conditional",
+        "legacy_blank": "warn"
+      },
+      "Final Discovery Chat Link": {
+        "type": "url",
+        "level": "optional",
+        "legacy_blank": "warn"
+      },
+      "Chat Link Last Updated": {
+        "type": "iso_date",
+        "level": "optional",
+        "legacy_blank": "warn"
+      },
+      "AQUALEX/FAOLEX Cross-Check": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Final AI Gap-Check Completed": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Approximate Search Time (hours)": {
+        "type": "hours",
+        "level": "conditional",
+        "legacy_blank": "warn"
+      },
+      "Important Unresolved Source Issue": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Unresolved Source Issue Type": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Unresolved Source Issue Notes": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Country Search Status": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      }
+    },
+    "HistoricalSourceLog": {
+      "Country": {
+        "type": "country",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Exact Document Title": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "quarantine"
+      },
+      "Issuing Authority": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Document Year": {
+        "type": "year_or_not_stated",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Historical Status": {
+        "type": "vocab",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Operative From": {
+        "type": "operative_date",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Operative To": {
+        "type": "operative_date",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Brief Allocation-Relevant Description": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Source File": {
+        "type": "source_file",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Source URL": {
+        "type": "url_or_not_stated",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      },
+      "Operative-Period Evidence / Notes": {
+        "type": "text",
+        "level": "mandatory",
+        "legacy_blank": "warn"
+      }
+    }
+  },
+  "conditional_rules": {
+    "SearchLog": {
+      "discovery_fields_required_when_status_in": [
+        "Discovery Complete",
+        "Collection Complete"
+      ],
+      "discovery_fields": [
+        "AI Discovery Date",
+        "AI Product / Platform",
+        "Exact AI Model",
+        "Prompt Version",
+        "Approximate Search Time (hours)"
+      ],
+      "publication_provenance_fields": [
+        "Final Discovery Chat Link",
+        "Chat Link Last Updated"
+      ],
+      "completed_status_requires_yes": [
+        "AQUALEX/FAOLEX Cross-Check",
+        "Final AI Gap-Check Completed"
+      ]
+    }
+  },
+  "header_aliases": {
+    "RuleRegister": {},
+    "SearchLog": {
+      "AQUALEX Cross-Check": "AQUALEX/FAOLEX Cross-Check"
+    },
+    "HistoricalSourceLog": {
+      "Operative- Period Evidence / Notes": "Operative-Period Evidence / Notes"
+    }
+  }
+}

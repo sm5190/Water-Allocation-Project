@@ -1,3 +1,6 @@
+# Text files are stored and checked out with LF on every platform, regardless of
+# core.autocrlf, so formatting checks behave the same in every clone.
+* text=auto eol=lf
 # Preserve exact bytes (line endings, encodings) of CSV contracts, fixtures and reference material.
 *.csv -text
 *.json -text
