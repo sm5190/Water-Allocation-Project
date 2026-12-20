@@ -84,7 +84,11 @@ uv run walloc export --staging OUT --kind rule_register --sheet "Register 1" \
 Export and reconcile first verify the staging directory (artifact presence,
 manifest, checksums, counts, batch identity, JSONL structure) and stop with
 exit code 2 on any problem, leaving existing outputs untouched. `--sheet` must
-name a sheet of the import batch.
+name a sheet of the import batch, and `--kind` a
+dataset that was imported. Quarantined records are never exported; a selection
+whose records are all quarantined is blocked, and every report states how many
+records were selected, exported and excluded. The CSV and report are published
+as a recoverable pair (see `docs/m0-import-and-contracts.md` §12).
 
 Exports are canonical UTF-8 without BOM (`--bom` adds one for Excel), CRLF, minimal quoting, in exact contract
 column order, using the raw source values. A report (`<out>.report.json`)

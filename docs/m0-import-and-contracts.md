@@ -221,13 +221,63 @@ the other characters that `str.splitlines()` treats as line breaks are
 ordinary characters inside evidence and survive import, loading,
 reconciliation and export unchanged.
 
-## 12. Sheet selection on export
+## 12. Export scope, quarantine and publication
 
-`--sheet` is checked against the manifest. A sheet that is not in the batch
-(a typo, or a duplicate that was rejected) is an error with exit 2 and no file
-is touched. A sheet that is in the batch but of another kind is refused, even
-if it has no staged records. A known sheet of the right kind with no staged
-records exports a header-only CSV, and the report names the sheet.
+### Scope
+
+Every export request is resolved against the verified manifest first:
+
+| Request | Result |
+|---|---|
+| `--sheet` not in the batch (typo, or a rejected duplicate) | exit 2, nothing written |
+| `--sheet` of another kind (including a historical sheet for the Rule Register) | exit 2, even if the sheet has no records |
+| no `--sheet`, and the kind was not imported at all (absent dataset) | exit 2, nothing written |
+| sheet or kind imported but with no records at all (genuinely empty) | header-only CSV, exit 0 |
+| every selected record is quarantined | blocked, exit 1, nothing written |
+| some selected records are quarantined | staged records exported under the usual strict validation; exclusions disclosed |
+
+Quarantined records are never exported. Every report (and every blocked
+result printed on stdout) states `scope`, `selected_records`,
+`exported_records`, `excluded_quarantined_records` and
+`excluded_quarantined_import_record_ids`.
+
+`--legacy-snapshot` skips strict validation of the staged records only. It
+still never includes quarantined records, and it is blocked in the same way
+when every selected record is quarantined, because a header-only file would
+misrepresent the dataset.
+
+### Recoverable publication (M0-007)
+
+The CSV and its report are published by `water_alloc.export.publish`:
+
+1. Both new files are written and flushed to uniquely named temporary files
+   (`.<name>.<random>.tmp`) in the destination directory, so no existing
+   file, including someone else's temporary file, is overwritten.
+2. Each existing previous file is copied to a uniquely named backup
+   (`.<name>.<random>.bak`); the previous file stays in place.
+3. The CSV, then the report, are replaced one at a time (each single
+   replacement is atomic on a local filesystem).
+4. If a replacement fails, every destination already replaced is restored
+   from its backup, or removed if it did not exist before, and the command
+   exits 2 with a `PublicationError`.
+5. If restoration fails, a `RollbackError` names the affected files and the
+   backups, which are kept for manual recovery. It is never silent.
+6. Temporary files and backups created by the call are removed.
+
+This is **not** an atomic multi-file transaction. Remaining limitations:
+
+* A process crash, forced termination or power loss between the two
+  replacements can leave the new CSV beside the previous report. The report
+  records the CSV's `sha256`; consumers must check it to detect a mismatched
+  pair.
+* A crash can leave `.tmp`/`.bak` files, which are not cleaned up
+  automatically. They are safe to delete once the pair is checked.
+* Directory entries are not fsynced. Synced folders (OneDrive and similar),
+  network shares and antivirus locks can make replacements fail or behave
+  less atomically; such failures are reported, not hidden.
+* Concurrent exports to the same path are not coordinated.
+
+The reconciliation report is a single file and uses the same mechanism.
 
 ## 13. Rollback (Git-based, non-destructive)
 
