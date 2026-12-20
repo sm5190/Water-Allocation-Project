@@ -75,4 +75,5 @@ testpaths = ["tests"]
 addopts = "-q -p no:cacheprovider -rfEsx"
 markers = [
     "pg: PostgreSQL integration test (needs WA_TEST_PG_* settings; WA_REQUIRE_PG=1 makes absence a failure)",
+    "docker: live provisioning check (needs Docker; WA_REQUIRE_DOCKER=1 makes absence a failure)",
 ]

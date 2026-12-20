@@ -1,5 +1,6 @@
 #!/usr/bin/env sh
-# Local CI for M1a (D5). Runs every gate; PostgreSQL tests may not skip.
+# Local CI for M1a (D5). Runs every gate; PostgreSQL tests (and, when Docker is
+# installed, the live provisioning checks) may not skip.
 #
 #   scripts/ci-local.sh PATH/TO/pg.env
 #
@@ -20,6 +21,8 @@ step() { printf '\n== %s\n' "$1"; }
 start=$(date +%s)
 
 if command -v docker >/dev/null 2>&1; then
+  # With Docker present, the live provisioning checks may not skip either.
+  export WA_REQUIRE_DOCKER=1
   step "disposable PostgreSQL (db-test)"
   docker compose --env-file "$env_file" --profile test up -d --wait db-test
 fi
