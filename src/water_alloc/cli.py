@@ -1,6 +1,7 @@
 """`walloc` command line.
 
 Exit codes: 0 success, 1 validation failed or export blocked, 2 usage/input error.
+`walloc db load` also uses 1 for a rejected snapshot and 3 for an unknown commit outcome.
 """
 
 from __future__ import annotations
@@ -93,7 +94,51 @@ def _parser() -> argparse.ArgumentParser:
     rec.add_argument("--old", required=True, type=Path)
     rec.add_argument("--new", required=True, type=Path)
     rec.add_argument("--out", required=True, type=Path)
+
+    _add_db_parser(sub)
     return parser
+
+
+def _add_db_parser(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    """`walloc db ...` (M1a). Needs the optional db extra; parsing it imports nothing."""
+    db = sub.add_parser(
+        "db",
+        help="PostgreSQL storage (M1a; needs the db extra)",
+        description="Database URLs are read from environment variables only "
+        "(WA_DATABASE_URL for loads, WA_DB_OWNER_URL for migrations); never pass them "
+        "as arguments.",
+    )
+    dbsub = db.add_subparsers(dest="db_command", required=True)
+    mig = dbsub.add_parser("migrate", help="apply or inspect schema migrations (owner role)")
+    mig.add_argument("--url-env", default="WA_DB_OWNER_URL", help="variable holding the URL")
+    group = mig.add_mutually_exclusive_group()
+    group.add_argument("--upgrade", metavar="REV", default=None, help="upgrade to REV (head)")
+    group.add_argument("--downgrade", metavar="REV", help="downgrade to REV (disposable DBs)")
+    group.add_argument("--check", action="store_true", help="fail if the schema has drifted")
+    group.add_argument("--current", action="store_true", help="print the current revision")
+    mig.add_argument(
+        "--allow-data-loss",
+        action="store_true",
+        help="let a downgrade drop tables that hold rows (disposable databases only)",
+    )
+    load = dbsub.add_parser("load", help="load a verified M0 staging directory")
+    load.add_argument("--staging", required=True, type=Path)
+    load.add_argument(
+        "--actor",
+        required=True,
+        help="self-declared actor label (stored as unauthenticated; never inferred)",
+    )
+    load.add_argument("--label", help="optional source label stored with the attempt")
+    load.add_argument("--url-env", default="WA_DATABASE_URL")
+    load.add_argument("--lock-timeout-ms", type=int, default=30_000)
+    show = dbsub.add_parser("show", help="summarize a loaded batch")
+    show.add_argument("batch_id")
+    show.add_argument("--url-env", default="WA_DATABASE_URL")
+    attempt = dbsub.add_parser("attempt", help="look up one load attempt (recovery)")
+    attempt.add_argument("attempt_id")
+    attempt.add_argument("--url-env", default="WA_DATABASE_URL")
 
 
 def _emit(value: object) -> None:
@@ -106,6 +151,17 @@ def _emit(value: object) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     raw_argv = list(sys.argv if argv is None else ["walloc", *argv])
+    if args.command == "db":
+        try:
+            from water_alloc.db.cli import run
+        except ImportError as exc:
+            print(
+                f"walloc: error: the db extra is not installed ({exc.name}); "
+                "install water-allocation-project[db]",
+                file=sys.stderr,
+            )
+            return 2
+        return run(args, _emit)
     try:
         if args.command == "import":
             encodings = {sheet: normalize_encoding_name(enc) for sheet, enc in args.encoding}
