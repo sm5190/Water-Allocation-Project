@@ -33,6 +33,14 @@ from water_alloc.contracts.validation import (
 )
 from water_alloc.identity import import_batch_id
 from water_alloc.legacy_import.crosswalk import build_crosswalk, render_crosswalk
+from water_alloc.legacy_import.integrity import (
+    ARTIFACT_NAMES,
+    DETERMINISTIC,
+    OPERATIONAL,
+    PipelineError,
+    StagingIntegrityError,
+    verify_staging,
+)
 from water_alloc.legacy_import.profile import build_profile
 from water_alloc.legacy_import.reader import (
     EncodingRejectedError,
@@ -45,19 +53,20 @@ from water_alloc.legacy_import.stager import (
     stage_file,
 )
 
-DETERMINISTIC = "deterministic"
-OPERATIONAL = "operational"
-ARTIFACT_NAMES = (
-    "manifest.json",
-    "staged.jsonl",
-    "quarantine.jsonl",
-    "profile.json",
-    "crosswalk_proposed.csv",
-)
-
-
-class PipelineError(Exception):
-    """Base class for import failures that the CLI reports with exit code 2."""
+__all__ = [
+    "ARTIFACT_NAMES",
+    "DETERMINISTIC",
+    "OPERATIONAL",
+    "InputError",
+    "OutputConflictError",
+    "PipelineError",
+    "StagingIntegrityError",
+    "build_artifacts",
+    "load_records",
+    "run_import",
+    "stage_inputs",
+    "verify_staging",
+]
 
 
 class InputError(PipelineError):
@@ -229,8 +238,14 @@ def _existing_batch(det_dir: Path) -> str | None:
     manifest = det_dir / "manifest.json"
     if not manifest.is_file():
         return None
-    data = cast(dict[str, Any], json.loads(manifest.read_text(encoding="utf-8")))
-    return str(data.get("import_batch_id"))
+    try:
+        data = json.loads(manifest.read_bytes().decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise OutputConflictError(f"{manifest} exists but is unreadable; not overwriting") from exc
+    batch = cast(dict[str, Any], data).get("import_batch_id") if isinstance(data, dict) else None
+    if not isinstance(batch, str):
+        raise OutputConflictError(f"{manifest} exists but has no batch ID; not overwriting")
+    return batch
 
 
 def run_import(
@@ -291,18 +306,13 @@ def run_import(
 
 
 def load_records(staging_dir: Path, include_quarantine: bool = False) -> list[dict[str, Any]]:
-    """Load staged (and optionally quarantined) records from an import output directory."""
-    det_dir = staging_dir / DETERMINISTIC
-    names = ["staged.jsonl"] + (["quarantine.jsonl"] if include_quarantine else [])
-    records: list[dict[str, Any]] = []
-    for name in names:
-        path = det_dir / name
-        if not path.is_file():
-            raise InputError(f"missing staging artifact: {path}")
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line:
-                records.append(cast(dict[str, Any], json.loads(line)))
-    return records
+    """Load staged (and optionally quarantined) records after verifying integrity.
+
+    Raises StagingIntegrityError if any artifact is missing, modified,
+    truncated, malformed or inconsistent with the manifest.
+    """
+    snapshot = verify_staging(staging_dir)
+    return snapshot.staged + (snapshot.quarantined if include_quarantine else [])
 
 
 @dataclass(frozen=True)
