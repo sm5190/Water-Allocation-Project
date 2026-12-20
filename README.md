@@ -1,10 +1,11 @@
 # Water_Allocation-Project
 
 Reproducible research workflow for formal within-country water allocation
-instruments. This repository currently contains **milestone M0 only**: offline
-data contracts, legacy workbook import, validation, profiling, deterministic
-staging and deterministic CSV export. There is no database, Google Drive, LLM,
-web application or network access in M0.
+instruments. This repository contains **milestone M0** (offline data
+contracts, legacy workbook import, validation, profiling, deterministic staging
+and deterministic CSV export) and **M1a** (optional PostgreSQL storage of
+verified staging snapshots). There is no Google Drive, LLM, web application or
+network access.
 
 - `water-allocation-context/` is **read-only reference material** (methodology
   Standard v2, architecture proposal, kit contracts and templates).
@@ -19,6 +20,10 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.12.
 uv sync                     # creates .venv and installs dev tools (no runtime deps)
 ```
 
+M0 has no runtime dependencies. The optional `db` extra (SQLAlchemy Core,
+psycopg 3, Alembic) is needed only for `walloc db`; see
+`docs/m1a-storage.md` for PostgreSQL setup, roles and commands.
+
 ## Quality gates
 
 ```sh
@@ -27,11 +32,19 @@ uv run ruff check .
 uv run pyright              # strict mode
 uv run pytest
 uv run python -B water-allocation-context/design/verify.py   # kit consistency check
+# M1a acceptance: with the WA_TEST_PG_* settings exported (docs/m1a-storage.md §8)
+WA_REQUIRE_PG=1 uv run pytest
+# or every gate at once (starts the disposable test server):
+scripts/ci-local.sh PATH/TO/pg.env
+# M0 without the db extra
+uv run --isolated --no-dev --with pytest --with hypothesis pytest tests --ignore=tests/db
 ```
 
 ## CLI (`walloc`)
 
 Exit codes: `0` success, `1` validation failed / export blocked, `2` input or usage error.
+The `walloc db` commands (M1a) are described in `docs/m1a-storage.md` §7.
+The `walloc db` commands (M1a) are described in `docs/m1a-storage.md` §7.
 
 ### Import legacy workbook exports
 
@@ -113,7 +126,9 @@ uv run python tests/synthetic.py /tmp/wa-demo-in   # fictional data only
 
 - `docs/m0-import-and-contracts.md` — contract, identity model, field levels,
   issue codes, determinism and reconciliation.
-- `docs/m1-migration-strategy.md` — how M0 staging maps into PostgreSQL in M1.
+- `docs/m1-migration-strategy.md` — the M1 plan (with M1a retractions).
+- `docs/m1a-storage.md` — M1a schema, constraints, load protocol, recovery,
+  roles, commands, rollback and limitations.
 
 ## Layout
 
@@ -124,6 +139,9 @@ src/water_alloc/
   contracts/validation.py   strict and legacy validation, issue codes, batch checks
   legacy_import/            reader, stager, profile, crosswalk, reconcile, pipeline
   export/csv_writer.py      deterministic CSV writer and kind guard
+  db/                       M1a: schema, load plan, loader, conflicts, migrations
   cli.py                    walloc entry point
 tests/                      synthetic fixtures and tests
+tests/db/                   M1a PostgreSQL integration tests and harness
+compose.yaml, deploy/       optional local PostgreSQL 16 (127.0.0.1 only)
 ```
