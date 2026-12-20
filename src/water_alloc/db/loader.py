@@ -7,9 +7,10 @@ Transaction protocol (see docs/m1a-storage.md for the full argument):
 2. In one transaction: take a transaction-scoped advisory lock for the batch
    (bounded by ``lock_timeout``), then look up the batch.
    * Same fingerprint: exact replay. Insert only an attempt and an audit event.
-   * Different fingerprint: classify, roll back, and record the rejected
-     attempt with the incoming artifacts in a separate transaction. The stored
-     batch is never touched.
+   * Different fingerprint: classify and roll back. The rejected attempt and
+     the incoming artifacts are then kept in a separate transaction under the
+     same lock; retention is reported only once it is confirmed (see 5). The
+     stored batch is never touched.
    * Absent: insert the attempt, batch, artifacts, files, records, issues and
      crosswalk, re-count what was written, then commit.
 3. Any failure before COMMIT is sent leaves nothing behind (the transaction is
@@ -18,9 +19,21 @@ Transaction protocol (see docs/m1a-storage.md for the full argument):
 4. A failure while COMMIT is in flight makes the outcome unknown. The loader
    reconnects, waits for the same advisory lock (so the original transaction
    has finished one way or the other) and looks up its own attempt ID:
-   found means committed; absent means it can no longer commit and is
-   recorded as failed. If the database cannot be reached, OutcomeUnknownError
-   reports the attempt ID: nothing is recorded and no rollback is claimed.
+   found means committed, but only if its outcome, batch ID and artifact
+   fingerprint (and the stored batch or retained artifacts) match this load;
+   absent means it can no longer commit and is recorded as failed. A mismatch,
+   an unreachable database or an expired lock wait raise OutcomeUnknownError
+   with the attempt ID: nothing is confirmed or recorded and no rollback is
+   claimed.
+5. Conflict retention follows the same rules: a failure before its COMMIT is a
+   confirmed retention failure (``failed``/``conflict_retention_failed``); a
+   lost acknowledgement is resolved by the recovery lookup of step 4.
+
+Every transaction runs at READ COMMITTED, set explicitly per connection and
+checked by ``_prepare``: the lookups after the advisory lock rely on a fresh
+statement snapshot. ``lock_timeout_ms`` must be a positive bounded integer.
+Batch sealing (migration 0004) makes the database refuse any child row that is
+not inserted by the transaction that created its batch.
 """
 
 from __future__ import annotations
@@ -37,6 +50,10 @@ from water_alloc import __version__
 from water_alloc.contracts.model import CONTRACT, Contract
 from water_alloc.db import schema as s
 from water_alloc.db.conflict import classify_conflict
+from water_alloc.db.limits import (
+    DEFAULT_LOCK_TIMEOUT_MS,
+    check_lock_timeout,
+)
 from water_alloc.db.plan import LoadPlan, SnapshotRejectedError, build_load_plan
 from water_alloc.db.projection import representable
 from water_alloc.db.settings import DatabaseConfigError
@@ -44,7 +61,7 @@ from water_alloc.legacy_import.integrity import VerifiedStaging
 
 Fault = Callable[[str, int], None]
 CHUNK = 500
-DEFAULT_LOCK_TIMEOUT_MS = 30_000
+ISOLATION = "READ COMMITTED"
 
 
 @dataclass(frozen=True)
@@ -107,23 +124,58 @@ class LoadError(Exception):
 
 
 class OutcomeUnknownError(Exception):
-    """COMMIT was sent but its acknowledgement was lost and the database could not
-    be reached to find out. Nothing was recorded; no rollback is claimed."""
+    """COMMIT was sent but not acknowledged, and recovery could not establish what
+    happened. Nothing was confirmed or recorded; no rollback is claimed.
 
-    def __init__(self, attempt_id: str, batch_id: str, fingerprint: str) -> None:
-        super().__init__(
-            f"outcome unknown for attempt {attempt_id} (batch {batch_id}): COMMIT was sent "
-            "but not acknowledged, and the database could not be reached to check. "
-            f"When it is reachable, run `walloc db attempt {attempt_id}`; if no attempt is "
-            "found, rerun the same load (an exact replay is safe)."
-        )
+    ``code`` is ``commit_unacknowledged`` (database unreachable or the recovery
+    lock wait expired), ``recovery_mismatch`` (an attempt with this ID exists but
+    does not match this load) or ``conflict_retention_unknown`` (the same, for
+    the transaction that keeps a conflicting variant's artifacts)."""
+
+    def __init__(
+        self,
+        attempt_id: str,
+        batch_id: str,
+        fingerprint: str,
+        *,
+        code: str = "commit_unacknowledged",
+        detail: str | None = None,
+    ) -> None:
+        lookup = f"run `walloc db attempt {attempt_id}`"
+        if code == "recovery_mismatch":
+            message = (
+                f"outcome unknown for attempt {attempt_id} (batch {batch_id}): COMMIT was not "
+                "acknowledged, and the attempt found after reconnecting does not match this "
+                f"load ({detail}). Nothing was confirmed or recorded. Investigate ({lookup}) "
+                "before retrying."
+            )
+        elif code == "conflict_retention_unknown":
+            message = (
+                f"batch {batch_id} already exists with different artifacts and is unchanged. "
+                f"COMMIT of the conflict receipt {attempt_id} was not acknowledged and could "
+                "not be checked, so whether the incoming artifacts were retained is unknown. "
+                f"When the database is reachable, {lookup}; if it is absent or not "
+                "rejected_conflict, rerun the same load (it is rejected again and retains "
+                "the evidence)."
+            )
+        else:
+            message = (
+                f"outcome unknown for attempt {attempt_id} (batch {batch_id}): COMMIT was "
+                "sent but not acknowledged, and recovery could not check it. When the "
+                f"database is reachable, {lookup}; if no attempt is found, rerun the same "
+                "load (an exact replay is safe)."
+            )
+        super().__init__(message)
         self.attempt_id = attempt_id
         self.batch_id = batch_id
         self.fingerprint = fingerprint
+        self.code = code
+        self.detail = detail
 
     def to_json(self) -> dict[str, Any]:
         return {
             "outcome": "outcome_unknown",
+            "error_code": self.code,
             "attempt_id": self.attempt_id,
             "batch_id": self.batch_id,
             "artifact_fingerprint": self.fingerprint,
@@ -132,6 +184,10 @@ class OutcomeUnknownError(Exception):
 
 
 class _WrittenMismatchError(Exception):
+    pass
+
+
+class _RecoveryMismatchError(Exception):
     pass
 
 
@@ -156,10 +212,23 @@ def lock_key(batch_id: str) -> int:
     return int.from_bytes(uuid.UUID(batch_id).bytes[:8], "big", signed=True)
 
 
+def _connect(engine: sa.Engine) -> sa.Connection:
+    """A connection whose transactions run at READ COMMITTED, whatever the server,
+    database, role or engine default is."""
+    return engine.connect().execution_options(isolation_level=ISOLATION)
+
+
 def _prepare(conn: sa.Connection, lock_timeout_ms: int) -> None:
     encoding = conn.execute(sa.text("SELECT current_setting('server_encoding')")).scalar_one()
     if encoding != "UTF8":
         raise DatabaseConfigError(f"server_encoding is {encoding}; M1a requires UTF8")
+    isolation = conn.execute(
+        sa.text("SELECT current_setting('transaction_isolation')")
+    ).scalar_one()
+    if isolation != ISOLATION.lower():
+        raise DatabaseConfigError(
+            f"transaction isolation is {isolation}; the M1a load protocol requires read committed"
+        )
     conn.execute(
         sa.text("SELECT set_config('lock_timeout', :value, true)"),
         {"value": f"{lock_timeout_ms}ms"},
@@ -250,7 +319,7 @@ def record_rejection(
     only). Returns (attempt_id, recorded); never raises for database errors."""
     context = ctx or _Context(_actor(actor), source_label)
     try:
-        with engine.begin() as conn:
+        with _connect(engine) as conn, conn.begin():
             _prepare(conn, DEFAULT_LOCK_TIMEOUT_MS)
             _insert_attempt(
                 conn,
@@ -364,6 +433,7 @@ def load_snapshot(
 ) -> LoadResult:
     """Load a verified snapshot. Returns inserted or replayed; raises LoadError or
     OutcomeUnknownError. See the module docstring for the protocol."""
+    check_lock_timeout(lock_timeout_ms)
     if source_label is not None and not representable(source_label):
         raise ValueError("the source label contains U+0000 or an unpaired surrogate")
     ctx = _Context(_actor(actor), source_label)
@@ -393,10 +463,10 @@ def load_snapshot(
         "loader_tool_version": __version__,
     }
     stage = "connect"
-    commit_sent = False
+    commit_sent: str | None = None  # the outcome being committed, once COMMIT is sent
     conflict: tuple[str, list[str]] | None = None
     try:
-        with engine.connect() as conn:
+        with _connect(engine) as conn:
             tx = conn.begin()
             stage = "lock"
             _prepare(conn, lock_timeout_ms)
@@ -421,7 +491,7 @@ def load_snapshot(
                 )
                 _audit(conn, ctx, "import.replayed", plan.batch_id, detail)
                 stage = "commit"
-                commit_sent = True
+                commit_sent = "replayed"
                 tx.commit()
                 return LoadResult(
                     "replayed",
@@ -459,7 +529,7 @@ def load_snapshot(
                     fault("before_commit", 0)
                 _audit(conn, ctx, "import.inserted", plan.batch_id, detail)
                 stage = "commit"
-                commit_sent = True
+                commit_sent = "inserted"
                 tx.commit()
                 return LoadResult(
                     "inserted",
@@ -470,9 +540,9 @@ def load_snapshot(
                     plan.incomplete(),
                 )
     except Exception as exc:
-        if commit_sent:
+        if commit_sent is not None:
             return _resolve_after_commit_error(
-                recovery_engine or engine, ctx, plan, lock_timeout_ms, exc
+                recovery_engine or engine, ctx, plan, commit_sent, lock_timeout_ms, exc
             )
         code = _error_code(exc)
         _, recorded = record_rejection(
@@ -498,31 +568,62 @@ def load_snapshot(
 
     assert conflict is not None
     klass, paths = conflict
-    recorded = _record_conflict(engine, ctx, plan, snap, klass, paths)
-    raise LoadError(
+    raise _retain_conflict(
+        engine, recovery_engine or engine, ctx, plan, klass, paths, lock_timeout_ms, fault
+    )
+
+
+def _conflict_error(
+    ctx: _Context, plan: LoadPlan, klass: str, paths: list[str], *, after_reconnect: bool = False
+) -> LoadError:
+    how = " (confirmed after reconnecting)" if after_reconnect else ""
+    return LoadError(
         "rejected_conflict",
         "artifact_fingerprint_conflict",
-        f"batch {plan.batch_id} already exists with different artifacts ({klass}); "
-        "the stored batch is unchanged and the incoming artifacts were kept with the attempt",
+        f"batch {plan.batch_id} already exists with different artifacts ({klass}); the stored "
+        f"batch is unchanged. The incoming artifacts are retained with attempt "
+        f"{ctx.attempt_id}{how}.",
         ctx.attempt_id,
         plan.batch_id,
-        recorded,
+        True,
         klass,
         paths,
     )
 
 
-def _record_conflict(
+def _attempt_artifacts(conn: sa.Connection, attempt_id: str) -> dict[str, str]:
+    """Retained artifacts of an attempt: name -> digest of the stored bytes (as the
+    database computes it, not as the row claims)."""
+    aa = s.import_attempt_artifact
+    return {
+        row.name: row.digest
+        for row in conn.execute(
+            sa.select(
+                aa.c.name, sa.func.encode(sa.func.sha256(aa.c.content), "hex").label("digest")
+            ).where(aa.c.attempt_id == attempt_id)
+        )
+    }
+
+
+def _retain_conflict(
     engine: sa.Engine,
+    recovery_engine: sa.Engine,
     ctx: _Context,
     plan: LoadPlan,
-    snap: VerifiedStaging,
     klass: str,
     paths: list[str],
-) -> bool:
+    lock_timeout_ms: int,
+    fault: Fault | None,
+) -> LoadError:
+    """Keep a rejected variant's artifacts with its attempt, and report only what is
+    confirmed. Returns the error to raise; raises OutcomeUnknownError itself."""
+    expected = {row["name"]: row["sha256"] for row in plan.artifact_rows}
+    commit_sent = False
     try:
-        with engine.begin() as conn:
-            _prepare(conn, DEFAULT_LOCK_TIMEOUT_MS)
+        with _connect(engine) as conn:
+            tx = conn.begin()
+            _prepare(conn, lock_timeout_ms)
+            _lock(conn, plan.batch_id)
             _insert_attempt(
                 conn,
                 ctx,
@@ -534,6 +635,8 @@ def _record_conflict(
                 conflict_class=klass,
                 conflict_paths=paths,
             )
+            if fault is not None:
+                fault("conflict_artifacts", 0)
             conn.execute(
                 s.import_attempt_artifact.insert(),
                 [
@@ -547,6 +650,8 @@ def _record_conflict(
                     for row in plan.artifact_rows
                 ],
             )
+            if _attempt_artifacts(conn, ctx.attempt_id) != expected:
+                raise _WrittenMismatchError("retained conflict artifacts differ from the snapshot")
             _audit(
                 conn,
                 ctx,
@@ -556,75 +661,206 @@ def _record_conflict(
                     "conflict_class": klass,
                     "conflict_paths": paths,
                     "incoming_fingerprint": plan.fingerprint,
+                    "artifacts_retained": len(expected),
                 },
             )
-    except sa_exc.SQLAlchemyError:
+            if fault is not None:
+                fault("conflict_before_commit", 0)
+            commit_sent = True
+            tx.commit()
+    except Exception as exc:
+        if commit_sent:
+            present, recorded = _recover(
+                recovery_engine,
+                ctx,
+                plan,
+                "rejected_conflict",
+                lock_timeout_ms,
+                exc,
+                absent_code="conflict_retention_failed",
+                unknown_code="conflict_retention_unknown",
+            )
+            if present:
+                return _conflict_error(ctx, plan, klass, paths, after_reconnect=True)
+            confirmed = "COMMIT of the conflict receipt was not acknowledged and, after "
+            confirmed += "reconnecting, the receipt is confirmed absent"
+        else:
+            _, recorded = record_rejection(
+                recovery_engine,
+                ctx.actor,
+                ctx.source_label,
+                "failed",
+                "conflict_retention_failed",
+                batch_id=plan.batch_id,
+                fingerprint=plan.fingerprint,
+                failure_stage="retain_conflict",
+                diagnostics={
+                    "exception": type(exc).__name__,
+                    "error_code": _error_code(exc),
+                    "conflict_class": klass,
+                    "conflict_paths": paths,
+                    "artifacts_retained": False,
+                },
+                ctx=ctx,
+            )
+            confirmed = (
+                f"keeping them failed before COMMIT ({type(exc).__name__}), so nothing of "
+                "that transaction can commit"
+            )
+        return LoadError(
+            "failed",
+            "conflict_retention_failed",
+            f"batch {plan.batch_id} already exists with different artifacts ({klass}); the "
+            f"stored batch is unchanged. The incoming artifacts were NOT retained: {confirmed}. "
+            "Rerun the same load to retry; it is rejected again and keeps the evidence.",
+            ctx.attempt_id,
+            plan.batch_id,
+            recorded,
+            klass,
+            paths,
+        )
+    return _conflict_error(ctx, plan, klass, paths)
+
+
+def _recovered(conn: sa.Connection, ctx: _Context, plan: LoadPlan, expected: str) -> bool:
+    """Look up this load's attempt after a lost acknowledgement. True if it committed
+    and every recovered detail matches; False if absent; _RecoveryMismatchError if an
+    attempt with this ID exists but is not the transaction this load committed."""
+    a, b = s.import_attempt, s.import_batch
+    row = conn.execute(
+        sa.select(a.c.outcome, a.c.claimed_batch_id, a.c.artifact_fingerprint).where(
+            a.c.attempt_id == ctx.attempt_id
+        )
+    ).first()
+    if row is None:
         return False
+    problems: list[str] = []
+    if row.outcome != expected:
+        problems.append(f"outcome {row.outcome} instead of {expected}")
+    if row.claimed_batch_id is None or str(row.claimed_batch_id) != plan.batch_id:
+        problems.append("a different batch ID")
+    if row.artifact_fingerprint != plan.fingerprint:
+        problems.append("a different artifact fingerprint")
+    if not problems and expected in ("inserted", "replayed"):
+        batch = conn.execute(
+            sa.select(b.c.artifact_fingerprint, b.c.load_attempt_id).where(
+                b.c.batch_id == plan.batch_id
+            )
+        ).first()
+        if batch is None or batch.artifact_fingerprint != plan.fingerprint:
+            problems.append("the stored batch does not carry this fingerprint")
+        elif expected == "inserted" and str(batch.load_attempt_id) != ctx.attempt_id:
+            problems.append("the stored batch was inserted by another attempt")
+    if not problems and expected == "rejected_conflict":
+        wanted = {r["name"]: r["sha256"] for r in plan.artifact_rows}
+        if _attempt_artifacts(conn, ctx.attempt_id) != wanted:
+            problems.append("the retained artifacts differ from the snapshot")
+    if problems:
+        raise _RecoveryMismatchError("; ".join(problems))
     return True
+
+
+def _recover(
+    engine: sa.Engine,
+    ctx: _Context,
+    plan: LoadPlan,
+    expected: str,
+    lock_timeout_ms: int,
+    original: BaseException,
+    *,
+    absent_code: str,
+    unknown_code: str,
+) -> tuple[bool, bool]:
+    """COMMIT of ``expected`` was sent and not acknowledged. Reconnect, wait on the
+    same batch lock (so the original transaction has ended and is visible if it
+    committed), and look the attempt up. Returns (committed, receipt_recorded);
+    raises OutcomeUnknownError when that cannot be established."""
+    try:
+        with _connect(engine) as conn:
+            tx = conn.begin()
+            _prepare(conn, lock_timeout_ms)
+            _lock(conn, plan.batch_id)
+            present = _recovered(conn, ctx, plan, expected)
+            try:
+                if present:
+                    _audit(
+                        conn,
+                        ctx,
+                        "import.outcome_confirmed",
+                        plan.batch_id,
+                        {"outcome": expected, "confirmed_after_reconnect": True},
+                    )
+                else:
+                    _insert_attempt(
+                        conn,
+                        ctx,
+                        "failed",
+                        batch_id=plan.batch_id,
+                        fingerprint=plan.fingerprint,
+                        error_code=absent_code,
+                        failure_stage="commit",
+                        diagnostics={
+                            "exception": type(original).__name__,
+                            "committed": False,
+                            "intended_outcome": expected,
+                            "confirmed_absent_after_reconnect": True,
+                        },
+                    )
+                    _audit(
+                        conn,
+                        ctx,
+                        "import.failed",
+                        plan.batch_id,
+                        {"error_code": absent_code, "confirmed_absent": True},
+                    )
+                tx.commit()
+                recorded = True
+            except sa_exc.SQLAlchemyError:
+                recorded = False  # the outcome is known; only its receipt is missing
+    except _RecoveryMismatchError as exc:
+        raise OutcomeUnknownError(
+            ctx.attempt_id,
+            plan.batch_id,
+            plan.fingerprint,
+            code="recovery_mismatch",
+            detail=str(exc),
+        ) from original
+    except (sa_exc.SQLAlchemyError, DatabaseConfigError) as exc:
+        raise OutcomeUnknownError(
+            ctx.attempt_id, plan.batch_id, plan.fingerprint, code=unknown_code
+        ) from exc
+    return present, recorded
 
 
 def _resolve_after_commit_error(
     engine: sa.Engine,
     ctx: _Context,
     plan: LoadPlan,
+    expected: str,
     lock_timeout_ms: int,
     original: BaseException,
 ) -> LoadResult:
-    """COMMIT was sent and failed to acknowledge. Find out what happened."""
-    try:
-        with engine.connect() as conn:
-            tx = conn.begin()
-            _prepare(conn, lock_timeout_ms)
-            # Waits until the original transaction (which held this lock) has ended.
-            _lock(conn, plan.batch_id)
-            a = s.import_attempt
-            row = conn.execute(
-                sa.select(a.c.outcome, a.c.artifact_fingerprint).where(
-                    a.c.attempt_id == ctx.attempt_id
-                )
-            ).first()
-            if row is not None:
-                _audit(
-                    conn,
-                    ctx,
-                    "import.outcome_confirmed",
-                    plan.batch_id,
-                    {"outcome": row.outcome, "confirmed_after_reconnect": True},
-                )
-                tx.commit()
-                return LoadResult(
-                    row.outcome,
-                    ctx.attempt_id,
-                    plan.batch_id,
-                    plan.fingerprint,
-                    plan.counts(),
-                    plan.incomplete(),
-                    confirmed_after_reconnect=True,
-                )
-            _insert_attempt(
-                conn,
-                ctx,
-                "failed",
-                batch_id=plan.batch_id,
-                fingerprint=plan.fingerprint,
-                error_code="commit_not_acknowledged",
-                failure_stage="commit",
-                diagnostics={
-                    "exception": type(original).__name__,
-                    "committed": False,
-                    "confirmed_absent_after_reconnect": True,
-                },
-            )
-            _audit(
-                conn,
-                ctx,
-                "import.failed",
-                plan.batch_id,
-                {"error_code": "commit_not_acknowledged", "confirmed_absent": True},
-            )
-            tx.commit()
-    except (sa_exc.SQLAlchemyError, DatabaseConfigError) as exc:
-        raise OutcomeUnknownError(ctx.attempt_id, plan.batch_id, plan.fingerprint) from exc
+    """COMMIT of ``expected`` (inserted or replayed) failed to acknowledge."""
+    present, recorded = _recover(
+        engine,
+        ctx,
+        plan,
+        expected,
+        lock_timeout_ms,
+        original,
+        absent_code="commit_not_acknowledged",
+        unknown_code="commit_unacknowledged",
+    )
+    if present:
+        return LoadResult(
+            expected,
+            ctx.attempt_id,
+            plan.batch_id,
+            plan.fingerprint,
+            plan.counts(),
+            plan.incomplete(),
+            confirmed_after_reconnect=True,
+        )
     raise LoadError(
         "failed",
         "commit_not_acknowledged",
@@ -632,7 +868,7 @@ def _resolve_after_commit_error(
         "(the transaction did not commit). Rerunning the load is safe.",
         ctx.attempt_id,
         plan.batch_id,
-        True,
+        recorded,
     ) from original
 
 

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from water_alloc.canonical import pretty_json
 from water_alloc.contracts.model import Kind
+from water_alloc.db.limits import DEFAULT_LOCK_TIMEOUT_MS, MAX_LOCK_TIMEOUT_MS, check_lock_timeout
 from water_alloc.export.csv_writer import (
     AbsentDatasetError,
     ExportBlockedError,
@@ -99,6 +100,13 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _lock_timeout(text: str) -> int:
+    try:
+        return check_lock_timeout(int(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _add_db_parser(
     sub: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
 ) -> None:
@@ -132,7 +140,12 @@ def _add_db_parser(
     )
     load.add_argument("--label", help="optional source label stored with the attempt")
     load.add_argument("--url-env", default="WA_DATABASE_URL")
-    load.add_argument("--lock-timeout-ms", type=int, default=30_000)
+    load.add_argument(
+        "--lock-timeout-ms",
+        type=_lock_timeout,
+        default=DEFAULT_LOCK_TIMEOUT_MS,
+        help=f"bounded wait for the batch lock, 1..{MAX_LOCK_TIMEOUT_MS} ms (default %(default)s)",
+    )
     show = dbsub.add_parser("show", help="summarize a loaded batch")
     show.add_argument("batch_id")
     show.add_argument("--url-env", default="WA_DATABASE_URL")
