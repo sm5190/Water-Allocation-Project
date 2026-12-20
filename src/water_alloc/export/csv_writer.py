@@ -148,6 +148,7 @@ def export_records(
         "dropped_extra_columns": sorted({k for r in records for k in r.get("extra", {})}),
     }
     if strict_errors:
+        report["rows"] = 0
         report["strict_validation"] = "failed"
         report["strict_errors"] = strict_errors
         raise ExportBlockedError(
@@ -192,6 +193,7 @@ class ExportSelection:
         return {
             "scope": {"kind": self.kind.value, "sheet": self.sheet},
             "selected_records": self.selected,
+            "candidate_records": len(self.records),
             "exported_records": len(self.records),
             "excluded_quarantined_records": len(self.excluded_quarantined),
             "excluded_quarantined_import_record_ids": list(self.excluded_quarantined),
@@ -239,6 +241,7 @@ def export_selection(
             "kind": selection.kind.value,
             "legacy_snapshot": legacy_snapshot,
             "strict_validation": "not run",
+            "rows": 0,
             **counts,
         }
         raise ExportBlockedError(
@@ -251,7 +254,7 @@ def export_selection(
             selection.kind, selection.records, legacy_snapshot, bom, contract
         )
     except ExportBlockedError as exc:
-        exc.report.update(counts)
+        exc.report.update(counts, exported_records=0, rows=0)
         raise
     report.update(counts)
     return data, report

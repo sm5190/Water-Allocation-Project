@@ -239,7 +239,9 @@ Every export request is resolved against the verified manifest first:
 Quarantined records are never exported. Every report (and every blocked
 result printed on stdout) states `scope`, `selected_records`,
 `exported_records`, `excluded_quarantined_records` and
-`excluded_quarantined_import_record_ids`.
+`excluded_quarantined_import_record_ids`. The `candidate_records` count is the
+selected total minus quarantined records. When validation blocks the export,
+`exported_records` and `rows` are both zero, even if candidates were present.
 
 `--legacy-snapshot` skips strict validation of the staged records only. It
 still never includes quarantined records, and it is blocked in the same way

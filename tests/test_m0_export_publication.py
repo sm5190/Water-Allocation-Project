@@ -306,6 +306,9 @@ def test_partial_selection_keeps_strict_validation_and_reports_counts(
     result = json.loads(capsysbinary.readouterr().out)
     assert {e["code"] for e in result["strict_errors"]} == {"pdf_page_missing"}
     assert result["excluded_quarantined_records"] == 1
+    assert result["selected_records"] == 2
+    assert result["candidate_records"] == 1
+    assert result["exported_records"] == result["rows"] == 0
     assert _pair(target) == before
     assert _export(out, target, Kind.RULE_REGISTER, "--legacy-snapshot") == 0
     report = json.loads(target.with_name("export.csv.report.json").read_bytes())
