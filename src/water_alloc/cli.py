@@ -6,7 +6,6 @@ Exit codes: 0 success, 1 validation failed or export blocked, 2 usage/input erro
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -16,15 +15,16 @@ from water_alloc.contracts.model import Kind
 from water_alloc.export.csv_writer import (
     ExportBlockedError,
     KindMismatchError,
+    UnknownSheetError,
     export_records,
     select_records,
     write_export,
 )
 from water_alloc.legacy_import.pipeline import (
     PipelineError,
-    load_records,
     run_import,
     validate_file,
+    verify_staging,
 )
 from water_alloc.legacy_import.reader import EncodingRejectedError, normalize_encoding_name
 from water_alloc.legacy_import.reconcile import reconcile
@@ -101,11 +101,6 @@ def _emit(value: object) -> None:
     sys.stdout.buffer.flush()
 
 
-def _batch(staging: Path) -> str:
-    manifest = json.loads((staging / "deterministic" / "manifest.json").read_text(encoding="utf-8"))
-    return str(manifest["import_batch_id"])
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     raw_argv = list(sys.argv if argv is None else ["walloc", *argv])
@@ -147,7 +142,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit(report)
             return 0 if report["valid"] else 1
         if args.command == "export":
-            records = select_records(load_records(args.staging), Kind(args.kind), args.sheet)
+            snapshot = verify_staging(args.staging)
+            records = select_records(
+                snapshot.staged, Kind(args.kind), args.sheet, known_sheets=snapshot.sheets
+            )
             try:
                 data, report = export_records(
                     Kind(args.kind), records, legacy_snapshot=args.legacy_snapshot, bom=args.bom
@@ -155,21 +153,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             except ExportBlockedError as exc:
                 _emit({"error": str(exc), **exc.report})
                 return 1
+            if args.sheet is not None:
+                report["sheet"] = args.sheet
             report_path = write_export(args.out, data, report)
             _emit({**report, "out": str(args.out), "report": str(report_path)})
             return 0
         if args.command == "reconcile":
+            old = verify_staging(args.old)
+            new = verify_staging(args.new)
             result = reconcile(
-                load_records(args.old, include_quarantine=True),
-                load_records(args.new, include_quarantine=True),
-                _batch(args.old),
-                _batch(args.new),
+                old.staged + old.quarantined,
+                new.staged + new.quarantined,
+                old.batch_id,
+                new.batch_id,
             )
             args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_bytes(pretty_json(result).encode("utf-8"))
+            temporary = args.out.with_name(f".{args.out.name}.tmp")
+            temporary.write_bytes(pretty_json(result).encode("utf-8"))
+            temporary.replace(args.out)
             _emit({"out": str(args.out), "summary": result["summary"]})
             return 0
-    except (PipelineError, EncodingRejectedError, KindMismatchError, OSError) as exc:
+    except (
+        PipelineError,
+        EncodingRejectedError,
+        KindMismatchError,
+        UnknownSheetError,
+        OSError,
+    ) as exc:
         print(f"walloc: error: {exc}", file=sys.stderr)
         return 2
     return 2

@@ -37,6 +37,10 @@ class HistoricalRecordRejectedError(KindMismatchError):
     """A Historical Source Log record was offered to the current Rule Register path."""
 
 
+class UnknownSheetError(ValueError):
+    """The requested sheet is not part of the import batch (for example a typo)."""
+
+
 class ExportBlockedError(ValueError):
     """Strict validation failed, so no export file was written."""
 
@@ -150,20 +154,51 @@ def export_records(
 
 
 def write_export(path: Path, data: bytes, report: dict[str, Any]) -> Path:
-    """Write the CSV atomically and its report alongside; returns the report path."""
+    """Write the CSV and its report; returns the report path.
+
+    Both are fully written to temporary files first, so a failure leaves any
+    existing export untouched.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_bytes(data)
-    temporary.replace(path)
     report_path = path.with_name(path.name + ".report.json")
-    report_path.write_bytes(pretty_json(report).encode("utf-8"))
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary_report = report_path.with_name(f".{report_path.name}.tmp")
+    try:
+        temporary.write_bytes(data)
+        temporary_report.write_bytes(pretty_json(report).encode("utf-8"))
+        temporary.replace(path)
+        temporary_report.replace(report_path)
+    finally:
+        for leftover in (temporary, temporary_report):
+            leftover.unlink(missing_ok=True)
     return report_path
 
 
 def select_records(
-    records: Sequence[dict[str, Any]], kind: Kind, sheet: str | None = None
+    records: Sequence[dict[str, Any]],
+    kind: Kind,
+    sheet: str | None = None,
+    known_sheets: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Select records for an export. A named sheet must belong to the requested kind."""
+    """Select records for an export. A named sheet must belong to the requested kind.
+
+    ``known_sheets`` (sheet -> kind, from the import manifest) distinguishes a
+    mistyped sheet, which raises UnknownSheetError, from a known sheet that
+    legitimately has no staged records, which yields an empty selection.
+    """
+    if sheet is not None and known_sheets is not None:
+        if sheet not in known_sheets:
+            raise UnknownSheetError(
+                f"sheet {sheet!r} is not in this import batch; known sheets: {sorted(known_sheets)}"
+            )
+        declared = known_sheets[sheet]
+        if declared != kind.value:
+            if kind is Kind.RULE_REGISTER and declared == Kind.HISTORICAL_SOURCE_LOG.value:
+                raise HistoricalRecordRejectedError(
+                    f"sheet {sheet!r} is a Historical Source Log; historical documents are "
+                    "logged only and never enter the Rule Register"
+                )
+            raise KindMismatchError(f"sheet {sheet!r} is a {declared} sheet, not {kind.value}")
     if sheet is not None:
         chosen = [r for r in records if r["sheet"] == sheet]
         require_kind(chosen, kind)
