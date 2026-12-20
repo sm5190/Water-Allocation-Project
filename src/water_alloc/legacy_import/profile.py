@@ -153,6 +153,37 @@ def build_profile(
         "rule_ids": _rule_id_profile(records),
         "provision_groups": _provision_profile(records),
         "evidence_scripts": _script_profile(records),
+        "possible_evidence_encoding_loss": _encoding_loss_profile(records),
+    }
+
+
+def _encoding_loss_profile(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Records flagged for human review against the archived source."""
+    flagged: list[dict[str, Any]] = []
+    for record in records:
+        fields = sorted(
+            {
+                issue["field"]
+                for issue in record["issues"]
+                if issue["code"] == "possible_evidence_encoding_loss"
+            }
+        )
+        if fields:
+            flagged.append(
+                {
+                    "sheet": record["sheet"],
+                    "ordinal": record["ordinal"],
+                    "import_record_id": record["import_record_id"],
+                    "country": _country(record),
+                    "disposition": record["disposition"],
+                    "fields": fields,
+                }
+            )
+    by_sheet: Counter[str] = Counter(item["sheet"] for item in flagged)
+    return {
+        "records": len(flagged),
+        "by_sheet": dict(sorted(by_sheet.items())),
+        "review_required": flagged,
     }
 
 

@@ -56,6 +56,7 @@ ISSUE_SEVERITY: dict[str, tuple[Severity, Severity]] = {
     "hours_not_half_step": ("info", "info"),
     "formula_like": ("warning", "warning"),
     "signed_numeric_value": ("info", "info"),
+    "possible_evidence_encoding_loss": ("warning", "warning"),
     "date_declared_format": ("info", "error"),
     "discovery_provenance_unresolved": ("info", "error"),
     "unicode_not_nfc": ("info", "info"),
@@ -146,6 +147,11 @@ _HOURS = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 # references, operators, function calls) is treated as a spreadsheet expression.
 _NUMBER = r"[0-9](?:[0-9.,\u00a0\u202f']*[0-9])?"
 _UNIT = r"(?:[^\W\d_]|[³²¹°])(?:[^\W\d_]|[³²¹°./])*"
+# Characters lost in a lossy re-encoding usually become "?" (one per character)
+# or U+FFFD. A run of two or more "?" is suspicious unless it directly follows a
+# word and ends it, as in emphatic punctuation ("allowed??", "¿Qué??").
+_QUESTION_RUN = re.compile(r"\?{2,}")
+_REPLACEMENT_CHARACTER = "\ufffd"
 _SIGNED_QUANTITY = re.compile(rf"^[+-] ?{_NUMBER}(?: ?[%‰])?(?:\s+{_UNIT})*$")
 
 # Legacy date formats that may be declared per sheet. Each names day, month and
@@ -192,6 +198,28 @@ def is_blank(value: str | None) -> bool:
 def is_signed_numeric(value: str) -> bool:
     """A leading + or - that begins an ordinary signed quantity such as -20%."""
     return _SIGNED_QUANTITY.match(value) is not None
+
+
+def encoding_loss_signals(value: str) -> dict[str, int]:
+    """Count signs that characters were lost before the value reached the workbook.
+
+    Returns an empty dict when nothing is suspicious. Never changes the value.
+    """
+    replacement = value.count(_REPLACEMENT_CHARACTER)
+    runs = 0
+    for match in _QUESTION_RUN.finditer(value):
+        before = value[match.start() - 1] if match.start() > 0 else ""
+        after = value[match.end()] if match.end() < len(value) else ""
+        follows_word = before != "" and (before.isalnum() or before in ")]»\"'")
+        ends_a_word = follows_word and not after.isalnum()
+        if not ends_a_word:
+            runs += 1
+    signals: dict[str, int] = {}
+    if runs:
+        signals["question_mark_runs"] = runs
+    if replacement:
+        signals["replacement_characters"] = replacement
+    return signals
 
 
 def is_formula_like(value: str) -> bool:
@@ -378,6 +406,19 @@ def validate_record(
         elif is_signed_numeric(value):
             detail = "signed numeric quantity; preserved unchanged (spreadsheets may reformat it)"
             issues.append(make_issue("signed_numeric_value", mode, spec.name, detail))
+        if spec.type == "evidence":
+            signals = encoding_loss_signals(value)
+            if signals:
+                found = ", ".join(
+                    f"{count} {name.replace('_', ' ')}" for name, count in signals.items()
+                )
+                detail = (
+                    f"possible character loss before import ({found}); preserved exactly, "
+                    "not reconstructed; compare with the archived source"
+                )
+                issues.append(
+                    make_issue("possible_evidence_encoding_loss", mode, spec.name, detail)
+                )
         if not unicodedata.is_normalized("NFC", value):
             detail = "not in Unicode NFC form; preserved unchanged"
             issues.append(make_issue("unicode_not_nfc", mode, spec.name, detail))
