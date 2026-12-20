@@ -81,6 +81,11 @@ uv run walloc export --staging OUT --kind rule_register --sheet "Register 1" \
   --legacy-snapshot --out exports/register1_snapshot.csv
 ```
 
+Export and reconcile first verify the staging directory (artifact presence,
+manifest, checksums, counts, batch identity, JSONL structure) and stop with
+exit code 2 on any problem, leaving existing outputs untouched. `--sheet` must
+name a sheet of the import batch.
+
 Exports are canonical UTF-8 without BOM (`--bom` adds one for Excel), CRLF, minimal quoting, in exact contract
 column order, using the raw source values. A report (`<out>.report.json`)
 lists formula-like cells, which are never altered.

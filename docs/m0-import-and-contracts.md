@@ -115,6 +115,7 @@ validation/export.
 | issue_flag_inconsistent, completion_predicate_unmet | warning | error | Search Log consistency (S p.15) |
 | formula_like | warning | warning | starts like a spreadsheet expression (`=`, `@`, TAB, CR, or `+`/`-` not followed by a plain quantity); reported, never altered |
 | signed_numeric_value | info | info | ordinary signed quantity such as `-20%`, `+34 hm³`, `-5 m³/s`; reported separately, never altered |
+| possible_evidence_encoding_loss | warning | warning | evidence contains U+FFFD or a run of two or more `?` that does not simply end a word (`???? ????`, `extracci??n`); preserved exactly, never reconstructed, listed in `profile.json` under `possible_evidence_encoding_loss.review_required` |
 | discovery_provenance_unresolved | info | error | Search Log chat link/date blank on a Discovery/Collection Complete row |
 | unicode_not_nfc, surrounding_whitespace, hours_not_half_step | info | info/warning | observations only |
 | rule_id_duplicate_in_sheet, rule_id_cross_sheet_collision | warning | error | never merge by Rule ID |
@@ -188,7 +189,47 @@ inputs and contract; artifact bytes additionally depend on the tool code, so a
 changed tool on the same batch is reported as a conflict instead of silently
 replacing artifacts.
 
-## 10. Rollback (Git-based, non-destructive)
+## 10. Duplicate inputs
+
+Policy (independent of argument order):
+
+* Byte-identical files declared with the **same** kind, encoding and date
+  format are one input. The copy with the lexicographically smallest sheet
+  name is kept; every other copy is listed in the manifest's
+  `rejected_inputs` with sheet, SHA-256, reason, kind, file name, size,
+  encoding and date format. Batch ID and all artifacts are therefore the same
+  whatever order the inputs are given in.
+* Byte-identical files declared with a **different** kind, encoding or date
+  format are a conflict: the result would depend on which reading wins, so
+  the import is refused (`InputError`, exit 2).
+
+## 11. Staging integrity
+
+Export and reconciliation read staging only after `verify_staging`
+(`legacy_import/integrity.py`) passes. It requires every artifact, the
+manifest schema `water_alloc.import_manifest/1` and its structure, an exact
+`artifacts.sha256` listing whose digests match, manifest digests that agree,
+the profile's batch ID, well-formed JSONL, record counts and dispositions that
+match the manifest, records whose batch, sheet and kind agree with the
+manifest, and unique Import Record IDs. Any failure is a
+`StagingIntegrityError` (exit 2) raised before anything is written. Existing
+exports and reconciliation reports are replaced only by complete temporary
+files, and an unreadable existing manifest is never overwritten by an import.
+
+JSONL records are separated by the byte LF only. U+2028, U+2029, U+0085 and
+the other characters that `str.splitlines()` treats as line breaks are
+ordinary characters inside evidence and survive import, loading,
+reconciliation and export unchanged.
+
+## 12. Sheet selection on export
+
+`--sheet` is checked against the manifest. A sheet that is not in the batch
+(a typo, or a duplicate that was rejected) is an error with exit 2 and no file
+is touched. A sheet that is in the batch but of another kind is refused, even
+if it has no staged records. A known sheet of the right kind with no staged
+records exports a header-only CSV, and the report names the sheet.
+
+## 13. Rollback (Git-based, non-destructive)
 
 Rollback never deletes `.git`, user files, research documents, `.env` or
 `.secrets/`.
