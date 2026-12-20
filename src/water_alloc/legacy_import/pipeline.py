@@ -90,9 +90,7 @@ def stage_inputs(
     if duplicated:
         raise InputError(f"sheet names must be unique within a batch: {duplicated}")
 
-    loaded: list[tuple[InputSpec, bytes]] = []
-    seen: dict[str, str] = {}
-    rejected: list[dict[str, str]] = []
+    candidates: list[tuple[InputSpec, bytes, str]] = []
     for spec in specs:
         if not spec.path.is_file():
             raise InputError(f"input file not found: {spec.path}")
@@ -102,14 +100,8 @@ def stage_inputs(
             except ValueError as exc:
                 raise InputError(f"{spec.sheet}: {exc}") from exc
         data = spec.path.read_bytes()
-        digest = sha256_bytes(data)
-        if digest in seen:
-            rejected.append(
-                {"sheet": spec.sheet, "sha256": digest, "reason": f"duplicate of {seen[digest]}"}
-            )
-            continue
-        seen[digest] = spec.sheet
-        loaded.append((spec, data))
+        candidates.append((spec, data, sha256_bytes(data)))
+    loaded, rejected = _resolve_duplicates(candidates)
 
     results: list[FileResult] = []
     for spec, data in sorted(loaded, key=lambda item: (item[0].kind.value, item[0].sheet)):
@@ -124,10 +116,56 @@ def stage_inputs(
     return results, records, rejected
 
 
+def _resolve_duplicates(
+    candidates: list[tuple[InputSpec, bytes, str]],
+) -> tuple[list[tuple[InputSpec, bytes]], list[dict[str, str]]]:
+    """Duplicate-content policy, independent of argument order.
+
+    Byte-identical files declared with the same kind, encoding and date format
+    are one input: the copy with the lexicographically smallest sheet name is
+    kept and the others are recorded as rejected with their provenance. The
+    same bytes declared with a different kind, encoding or date format are a
+    conflict, because the batch would depend on which reading wins; the whole
+    import is refused.
+    """
+    by_digest: dict[str, list[tuple[InputSpec, bytes]]] = {}
+    for spec, data, digest in candidates:
+        by_digest.setdefault(digest, []).append((spec, data))
+    loaded: list[tuple[InputSpec, bytes]] = []
+    rejected: list[dict[str, str]] = []
+    for digest, group in sorted(by_digest.items()):
+        readings = {(s.kind.value, s.encoding, s.date_format or "") for s, _ in group}
+        if len(readings) > 1:
+            sheets = sorted(s.sheet for s, _ in group)
+            raise InputError(
+                f"identical file content declared differently (kind, encoding or date format) "
+                f"for sheets {sheets}; declare it once"
+            )
+        group.sort(key=lambda item: item[0].sheet)
+        kept = group[0][0]
+        loaded.append(group[0])
+        rejected.extend(
+            {
+                "sheet": spec.sheet,
+                "sha256": digest,
+                "reason": f"duplicate of {kept.sheet}",
+                "kind": spec.kind.value,
+                "file_name": spec.path.name,
+                "size_bytes": str(len(data)),
+                "encoding": spec.encoding,
+                "date_format": spec.date_format or "",
+            }
+            for spec, data in group[1:]
+        )
+    rejected.sort(key=lambda item: item["sheet"])
+    return loaded, rejected
+
+
 def build_artifacts(
     specs: Sequence[InputSpec], contract: Contract = CONTRACT
 ) -> tuple[str, dict[str, bytes], dict[str, Any], list[dict[str, str]]]:
-    results, records, rejected = stage_inputs(specs, "legacy", contract)
+    results, records, provenance = stage_inputs(specs, "legacy", contract)
+    rejected = [{key: item[key] for key in ("sheet", "sha256", "reason")} for item in provenance]
     inputs: list[dict[str, str]] = []
     for r in results:
         item = {
@@ -175,7 +213,7 @@ def build_artifacts(
             }
             for item, r in zip(inputs, results, strict=True)
         ],
-        "rejected_inputs": rejected,
+        "rejected_inputs": provenance,
         "counts": counts,
         "artifacts": {name: sha256_bytes(data) for name, data in sorted(artifacts.items())},
         "persistent_rule_uuids_minted": False,
