@@ -44,7 +44,6 @@ uv run --isolated --no-dev --with pytest --with hypothesis pytest tests --ignore
 
 Exit codes: `0` success, `1` validation failed / export blocked, `2` input or usage error.
 The `walloc db` commands (M1a) are described in `docs/m1a-storage.md` §7.
-The `walloc db` commands (M1a) are described in `docs/m1a-storage.md` §7.
 
 ### Import legacy workbook exports
 
@@ -143,5 +142,6 @@ src/water_alloc/
   cli.py                    walloc entry point
 tests/                      synthetic fixtures and tests
 tests/db/                   M1a PostgreSQL integration tests and harness
-compose.yaml, deploy/       optional local PostgreSQL 16 (127.0.0.1 only)
+compose.yaml, deploy/       optional local PostgreSQL 16 (127.0.0.1 only); initdb/ is shared,
+                            initdb-test/ is mounted into the disposable db-test service only
 ```

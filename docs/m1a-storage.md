@@ -18,7 +18,7 @@ M0 identifiers and bytes are unchanged (golden vectors in
 `tests/db/test_db_plan.py` were produced by the `v0.1.0` tag's code). A future
 staging-semantics version is described in §9 and is not implemented.
 
-## 2. Schema (schema `walloc`, Alembic revisions 0001-0003)
+## 2. Schema (schema `walloc`, Alembic revisions 0001-0004)
 
 ```mermaid
 erDiagram
@@ -118,6 +118,9 @@ erDiagram
 |---|---|---|
 | all ten tables | `<t>_append_only` (BEFORE UPDATE OR DELETE), `<t>_no_truncate` triggers | History cannot be rewritten, even by the owner (SQLSTATE 23001) |
 | all ten tables | `REVOKE ALL FROM PUBLIC`; `GRANT SELECT, INSERT TO walloc_runtime` | The runtime role can only read and append (42501 otherwise) |
+| `import_batch`, `import_attempt` | `created_txid` (NOT NULL, `ck_<t>_created_txid > 0`), stamped by the BEFORE INSERT trigger `<t>_stamp_creator` with `pg_current_xact_id()` (a supplied value is overwritten) | Records which transaction created the row (0004) |
+| `import_artifact`, `import_file`, `import_rejected_input`, `import_record`, `import_issue`, `crosswalk_proposal` | BEFORE INSERT trigger `<t>_sealed` → `walloc.require_open_batch()` | **Sealing:** a child row may only be inserted by the transaction that created its batch. Batch not visible: 23503; batch created by another transaction (committed): 23001 "is sealed". Applies to the owner too (0004) |
+| `import_attempt_artifact` | BEFORE INSERT trigger `import_attempt_artifact_sealed` → `walloc.require_open_conflict_attempt()` | Conflict evidence only for a `rejected_conflict` attempt (23514 otherwise), and only in the transaction that created it (23001 afterwards) (0004) |
 | `import_attempt` | `ck_import_attempt_outcome`, `_conflict_class`, `_conflict_only_on_conflict`, `_error_code`, `_batch_known`, `_fingerprint`, `_actor`, `_actor_self_declared` | Receipts are internally consistent; actors are non-blank and never "authenticated" |
 | `import_attempt` | `uq_import_attempt_one_insert_per_batch` (partial unique) | At most one inserting attempt per batch |
 | `import_batch` | `fk_import_batch_inserting_attempt` (attempt_id, outcome, batch) + `ck_import_batch_load_outcome` | A batch exists only through its own `inserted` attempt |
@@ -186,20 +189,45 @@ verifies it exactly as `verify_staging` does, and returns the bytes. Then
   row for row and byte for byte; missing, extra, repeated or changed rows are
   rejected. `sheets_using_rule_id` is stored as M0's string, never split.
 
-The original CSV bytes are not part of staging, so their digests are carried as
-claims and never "revalidated".
+* **readings recompute (M1A-005):** for every parsed record the plan reruns
+  M0's own validation (`stager.record_findings`, then `apply_batch_checks` over
+  the whole snapshot) under the file's declared kind and date format, and
+  requires the stored `issues`, `normalized`, `legacy_keys` and `disposition` to
+  be exactly what M0 produces. It also checks that `fields` + `extra` are a
+  partition of `raw_cells` under the file's header profile, and that a
+  kind/header mismatch matches profile.json's `kind_header_mismatch` issue.
+  Nothing is rewritten: a difference is `rejected_inconsistent`
+  (`normalized_mismatch`, `issue_mismatch`, `legacy_keys_mismatch`,
+  `disposition_mismatch`, `field_mapping_inconsistent`,
+  `header_profile_inconsistent`, `kind_mismatch`, `record_shape_invalid`),
+  before any row is written. A kind or date format that M0 v0.1.0 cannot have
+  produced is `rejected_unsupported`. Different declared policies over the same
+  bytes are different batches and are each accepted with their own readings
+  (`%d/%m/%Y` → 2026-04-03; `%m/%d/%Y` → 2026-03-04).
+
+**Boundary: internal consistency, not source authenticity.** The plan proves
+that a snapshot is exactly what M0 v0.1.0 would derive from the `raw_cells`,
+header profile and declared policies it contains. It cannot prove that those
+cells are what the source file holds: the original CSV bytes are not part of
+staging, so `source_file_sha256`, `record_sha256`, byte and line locations and
+the parse-error reason of a fragment (`raw_text` is checked; the reason text
+comes from the CSV parser) are carried as claims and never "revalidated".
+Someone who rewrites a cell and recomputes every digest creates a *different,
+self-consistent* reading; detecting that needs the archived source (Drive,
+later milestones) and its digest.
 
 ## 5. Transactions
 
 ```
 plan = build_load_plan(verified)                       # offline; rejection -> receipt only
-BEGIN
-  set_config('lock_timeout', N ms, local)              # bounded wait
+BEGIN                                                  # READ COMMITTED, checked
+  set_config('lock_timeout', N ms, local)              # bounded wait, 1 ms..1 h
   pg_advisory_xact_lock(first 8 bytes of batch UUID)    # one loader per batch
   existing = SELECT artifact_fingerprint FROM import_batch WHERE batch_id = :b
   same fingerprint   -> INSERT attempt(replayed) + audit; COMMIT       # exact replay
   other fingerprint  -> classify; ROLLBACK;
-                        new tx: attempt(rejected_conflict) + 6 incoming artifacts + audit
+                        new tx: same lock; attempt(rejected_conflict) + 6 incoming
+                        artifacts; verify their digests in the database; audit; COMMIT
   absent             -> INSERT attempt(inserted), batch, artifacts, files, rejected inputs,
                         records + issues (chunks of 500), crosswalk;
                         re-count per sheet/disposition, issues, crosswalk, artifacts,
@@ -212,12 +240,46 @@ BEGIN
 * **Killed process**: the server rolls back the open transaction when the
   client disappears; no receipt can be written. Rerun the load.
 * **Failure while COMMIT is in flight**: the outcome is unknown. The loader
-  reconnects, waits on the same advisory lock (so the original transaction has
-  ended either way) and looks up its own attempt ID. Found: the load
-  committed (`confirmed_after_reconnect`). Absent: it can no longer commit, so
-  a `failed` attempt with `commit_not_acknowledged` is recorded. Database
-  unreachable: `OutcomeUnknownError` (exit 3) prints the attempt ID. Nothing is
-  recorded and no rollback is claimed.
+  reconnects (READ COMMITTED), waits on the same advisory lock (so the
+  original transaction has ended either way) and looks up its own attempt ID.
+  * Found **and** it matches what this load sent: outcome, claimed batch ID,
+    artifact fingerprint, and for an insert the batch row's fingerprint and
+    `load_attempt_id`, for a conflict receipt the six retained artifact digests
+    as the database computes them: confirmed (`confirmed_after_reconnect`,
+    audit `import.outcome_confirmed`).
+  * Found but **anything differs**: `OutcomeUnknownError` with
+    `error_code = recovery_mismatch` (exit 3). Nothing is confirmed, audited or
+    recorded; the attempt ID is printed for investigation.
+  * Absent: it can no longer commit, so a `failed` attempt with
+    `commit_not_acknowledged` is recorded.
+  * Database unreachable or the lock wait expires: `OutcomeUnknownError`
+    (exit 3) prints the attempt ID. Nothing is recorded and no rollback is
+    claimed.
+
+**Isolation (M1A-006).** Every loader connection, including recovery and
+receipts, is opened with `isolation_level="READ COMMITTED"`, and each
+transaction checks `current_setting('transaction_isolation')` and refuses to
+continue otherwise (`DatabaseConfigError`). A server or role default of
+`serializable` or `repeatable read` therefore cannot change what the lookup
+after the lock sees.
+
+**Lock waits (M1A-007).** `lock_timeout_ms` must be an integer from 1 to
+3,600,000 (default 30,000); PostgreSQL treats 0 as "wait forever", so 0,
+negative values, booleans and non-integers are refused by
+`water_alloc.db.limits.check_lock_timeout` in `load_snapshot` and by the CLI's
+argument parser, before any connection is made.
+
+**Sealing (M1A-001).** Migration 0004 makes a committed batch immutable as a
+*set*, not only row by row: every child insert must come from the transaction
+that inserted the batch (`created_txid`, stamped by the database). A later
+session, including a second loader, a direct `INSERT` by the runtime role or
+the owner, cannot add records, issues, files, rejected inputs, artifacts or
+crosswalk rows to it. While the batch is uncommitted, other sessions cannot see
+it, so their inserts fail the existence check (23503). Retained conflict
+artifacts are sealed the same way against their attempt. Replay, rollback and
+retry are unchanged: a rolled-back batch never existed, so the retry creates it
+afresh in its own transaction. Attempts and audit events stay append-only and
+unsealed: every load, replay, rejection and confirmation adds its own rows.
 
 Recovery lookup:
 
@@ -243,6 +305,22 @@ Every variant of an existing batch ID is rejected; the class explains why
 
 Reported paths are redacted: non-schema keys such as sheet names are `*`.
 
+### Conflict evidence is reported only when stored (M1A-004)
+
+The `rejected_conflict` outcome and the message "the incoming artifacts are
+retained with attempt …" are returned only after the retention transaction has
+committed **and** its six artifact digests were read back from the database.
+
+| What happened | Outcome | `error_code` | Exit |
+|---|---|---|---|
+| retention committed and verified (also after a lost ack, confirmed on reconnect) | `rejected_conflict` | `artifact_fingerprint_conflict` | 1 |
+| retention failed before COMMIT (insert error, trigger, fault, connection lost before COMMIT reached the server and confirmed absent) | `failed` (receipt recorded best effort, `diagnostics.artifacts_retained = false`) | `conflict_retention_failed` | 2 |
+| COMMIT sent, acknowledgement lost, database unreachable | outcome unknown | `conflict_retention_unknown` | 3 |
+| recovered attempt differs from what was sent | outcome unknown | `recovery_mismatch` | 3 |
+
+A failure message says the artifacts were **NOT retained** and that rerunning
+the same load is safe. The stored batch is never touched on any of these paths.
+
 ## 6. Roles and local PostgreSQL
 
 | Role | Rights | Used by |
@@ -250,7 +328,7 @@ Reported paths are redacted: non-schema keys such as sheet names are `*`.
 | `wa_owner` | owns schema `walloc`; runs migrations | `walloc db migrate` (`WA_DB_OWNER_URL`) |
 | `walloc_runtime` (NOLOGIN) | USAGE on schema; SELECT, INSERT on every table | granted to `wa_app` |
 | `wa_app` | member of `walloc_runtime` | `walloc db load/show/attempt` (`WA_DATABASE_URL`) |
-| `wa_test_admin` | CREATEDB, `pg_signal_backend`, `pg_read_all_stats`; no access to `wa_dev` | integration tests only |
+| `wa_test_admin` | CREATEDB, `pg_signal_backend`, `pg_read_all_stats` | **disposable test server only**; never created on the development server |
 
 Requirements: PostgreSQL 16 (tested: 16.16, image
 `postgres:16@sha256:ecbbbb04...46ea`), `server_encoding = UTF8`; the loader
@@ -262,16 +340,61 @@ Docker (optional; any isolated PostgreSQL 16 with the same roles works):
 ```sh
 # 1. A local env file OUTSIDE the repository and outside synced folders, e.g.
 #    ~/.config/walloc/pg.env, defining WA_PG_SUPERUSER_PASSWORD,
-#    WA_PG_OWNER_PASSWORD, WA_PG_APP_PASSWORD, WA_PG_TEST_ADMIN_PASSWORD.
+#    WA_PG_OWNER_PASSWORD, WA_PG_APP_PASSWORD (and, for db-test only,
+#    WA_PG_TEST_ADMIN_PASSWORD; the dev service never receives it).
 # 2. Development server (named volume, 127.0.0.1:55432):
 docker compose --env-file ~/.config/walloc/pg.env up -d --wait db
 # 3. Disposable test server (tmpfs, 127.0.0.1:55433):
 docker compose --env-file ~/.config/walloc/pg.env --profile test up -d --wait db-test
 ```
 
-`deploy/postgres/initdb/10-walloc-roles.sh` creates the roles and `wa_dev` on
-first start. Database URLs are read from environment variables only and are
-never printed (messages show host:port/database).
+Provisioning (runs once per data directory, M1A-002/003):
+
+| Script | Mounted into | Creates |
+|---|---|---|
+| `deploy/postgres/initdb/10-walloc-roles.sh` | `db` and `db-test` (single-file mounts) | `walloc_runtime`, `wa_owner`, `wa_app`, database `wa_dev` |
+| `deploy/postgres/initdb-test/20-walloc-test-admin.sh` | `db-test` only | `wa_test_admin` with its test-only grants |
+
+The `db` service's environment holds only the superuser, owner and app
+passwords; `WA_TEST_ADMIN_PASSWORD` is set on `db-test` alone, and `db` starts
+without any test-admin setting. The scripts read passwords inside psql with
+`\getenv` and insert them as quoted literals (`PASSWORD :'owner_pw'`), so no
+password appears in a process argument list (`ps`, `/proc/*/cmdline`). They
+set `VERBOSITY terse`, `log_statement = 'none'` and
+`log_min_error_statement = 'panic'` so an error does not echo the statement
+to the client or the server log, and they never enable shell tracing.
+`tests/db/test_db_provisioning.py` checks all of this statically, and (with
+Docker) renders the real compose configuration with synthetic passwords, starts
+throwaway containers from it with a psql argument logger, and checks roles,
+grants, argument lists and logs.
+
+Database URLs are read from environment variables only and are never printed
+(messages show host:port/database).
+
+**Remediating a development volume initialized before this fix.** The earlier
+layout created `wa_test_admin` on `db` as well. Do not delete or recreate the
+volume. Check, then remove the role in place, as the superuser, from a shell
+that already has the superuser password in its environment (never on the
+command line):
+
+```sh
+docker compose --env-file ~/.config/walloc/pg.env up -d --wait db
+docker compose exec db psql -U wa_superuser -d postgres -Atc \
+  "SELECT rolname FROM pg_roles WHERE rolname = 'wa_test_admin'"     # empty: nothing to do
+docker compose exec db psql -U wa_superuser -d postgres -Atc \
+  "SELECT datname FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+   WHERE r.rolname = 'wa_test_admin'"                                # must be empty; else stop and ask
+docker compose exec db psql -U wa_superuser -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+ALTER ROLE wa_test_admin NOLOGIN;
+REVOKE pg_signal_backend, pg_read_all_stats FROM wa_test_admin;
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'wa_test_admin';
+DROP ROLE wa_test_admin;  -- refuses (and changes nothing) if the role still owns objects
+SQL
+```
+
+If `DROP ROLE` refuses, leave the role at `NOLOGIN` without grants and report
+it; do not run `DROP OWNED`. Then remove `WA_PG_TEST_ADMIN_PASSWORD` from any
+env file used only for the development server.
 
 ## 7. CLI
 
@@ -285,10 +408,15 @@ uv run walloc db show BATCH_ID
 uv run walloc db attempt ATTEMPT_ID
 ```
 
+`--lock-timeout-ms N` bounds the wait for another loader of the same batch
+(1 to 3,600,000; default 30,000); 0, negative and non-integer values exit 2
+before connecting.
+
 `--actor` is required, non-blank, stored as given and marked unauthenticated;
 the OS user name is never captured. Exit codes: 0 inserted/replayed/found;
-1 rejected or not found; 2 failed (not committed) or configuration error;
-3 outcome unknown.
+1 rejected or not found; 2 failed (not committed, including
+`conflict_retention_failed`) or configuration error; 3 outcome unknown
+(`commit_unacknowledged`, `conflict_retention_unknown`, `recovery_mismatch`).
 
 ## 8. Tests and validation
 
@@ -309,7 +437,14 @@ the disposable test server. Each test clones a migrated template into its own
 The harness refuses any database not named `wa_test_*`, and refuses to run if
 `WA_DATABASE_URL` or `WA_DB_OWNER_URL` name the same server. Without the
 settings the PostgreSQL tests are skipped with a visible reason; with
-`WA_REQUIRE_PG=1` they fail.
+`WA_REQUIRE_PG=1` they fail. The live provisioning checks (marker `docker`)
+skip visibly without Docker; `WA_REQUIRE_DOCKER=1` (set by
+`scripts/ci-local.sh` whenever Docker is installed) makes that a failure.
+
+Regression tests for the M1a review: `test_db_sealing.py` (M1A-001),
+`test_db_provisioning.py` (M1A-002, M1A-003), `test_db_recovery.py`
+(M1A-004, M1A-006), `test_db_readings.py` (M1A-005, offline) and
+`test_db_limits.py` (M1A-007, offline).
 
 `tests/test_m0_without_db_extra.py` runs M0 import, validate, export and
 reconcile with SQLAlchemy, psycopg and Alembic blocked.
@@ -320,6 +455,13 @@ reconcile with SQLAlchemy, psycopg and Alembic blocked.
 * **Schema, disposable databases:** `walloc db migrate --downgrade REV`. A
   downgrade refuses to drop tables that hold rows unless `--allow-data-loss`
   is given. Rehearsed up/down/up in the test suite.
+* **0004 (sealing):** `walloc db migrate --downgrade 0003_crosswalk_proposal`
+  drops the sealing triggers, their three functions and the `created_txid`
+  columns. Removing sealing weakens existing protections, so it refuses while
+  `import_batch` or `import_attempt` hold rows unless `--allow-data-loss` is
+  given (no rows are deleted; only the protection is removed). Upgrading a
+  populated 0003 database stamps every existing batch and attempt with the
+  migration's own transaction, so all of them are sealed from then on.
 * **Persistent databases:** never downgrade to remove data. Import history is
   append-only; superseding a mistaken load needs an audited batch-status
   decision, which arrives with M1b.
@@ -339,4 +481,12 @@ reconcile with SQLAlchemy, psycopg and Alembic blocked.
 * Attempt receipts for rejected conflicts keep the incoming artifacts (D8);
   retention beyond disposable databases is undecided.
 * No migration container: migrations run through `walloc db migrate`.
+* Sealing relies on PostgreSQL transaction IDs (`pg_current_xact_id()`, 64-bit,
+  epoch-extended, never reused). A superuser can still disable triggers
+  (`ALTER TABLE ... DISABLE TRIGGER`, `session_replication_role = replica`); the
+  database protects against the application and owner roles, not against a
+  superuser.
+* Readings are recomputed with M0 v0.1.0's validation; a future M0 whose
+  validation changes needs the staging-semantics version above before its
+  snapshots can be loaded.
 * GitHub Actions is not enabled (D5); the local command above is the CI command.
