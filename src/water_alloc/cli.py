@@ -13,11 +13,12 @@ from pathlib import Path
 from water_alloc.canonical import pretty_json
 from water_alloc.contracts.model import Kind
 from water_alloc.export.csv_writer import (
+    AbsentDatasetError,
     ExportBlockedError,
     KindMismatchError,
     UnknownSheetError,
-    export_records,
-    select_records,
+    export_selection,
+    select_for_export,
     write_export,
 )
 from water_alloc.export.publish import publish_files
@@ -144,12 +145,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if report["valid"] else 1
         if args.command == "export":
             snapshot = verify_staging(args.staging)
-            records = select_records(
-                snapshot.staged, Kind(args.kind), args.sheet, known_sheets=snapshot.sheets
+            selection = select_for_export(
+                snapshot.staged, snapshot.quarantined, Kind(args.kind), args.sheet, snapshot.sheets
             )
             try:
-                data, report = export_records(
-                    Kind(args.kind), records, legacy_snapshot=args.legacy_snapshot, bom=args.bom
+                data, report = export_selection(
+                    selection, legacy_snapshot=args.legacy_snapshot, bom=args.bom
                 )
             except ExportBlockedError as exc:
                 _emit({"error": str(exc), **exc.report})
@@ -177,6 +178,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         EncodingRejectedError,
         KindMismatchError,
         UnknownSheetError,
+        AbsentDatasetError,
         OSError,  # includes PublicationError and RollbackError
     ) as exc:
         print(f"walloc: error: {exc}", file=sys.stderr)

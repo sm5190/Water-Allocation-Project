@@ -88,8 +88,11 @@ def test_mistyped_sheet_fails_with_exit_2_and_keeps_existing_export(
     assert sorted(p.name for p in target.parent.iterdir()) == ["rules.csv", "rules.csv.report.json"]
 
 
-def test_known_sheet_without_staged_records_exports_header_only(tmp_path: Path) -> None:
-    out = _import(tmp_path, [rule_row(**{"Entry Date": "03/04/2026"})])  # quarantined
+def test_genuinely_empty_imported_sheet_exports_header_only(tmp_path: Path) -> None:
+    # The sheet was imported but holds no records at all (header only). Exporting
+    # it is legitimate. (A sheet whose records are all quarantined is not empty:
+    # see M0-008 and test_m0_export_safety.py.)
+    out = _import(tmp_path, [])
     target = tmp_path / "empty.csv"
     code = _cli("export", "--staging", str(out), "--kind", "rule_register",
                 "--sheet", "Register 1", "--out", str(target))  # fmt: skip
@@ -97,6 +100,7 @@ def test_known_sheet_without_staged_records_exports_header_only(tmp_path: Path) 
     assert target.read_bytes().count(b"\r\n") == 1
     report = json.loads((tmp_path / "empty.csv.report.json").read_bytes())
     assert report["rows"] == 0 and report["sheet"] == "Register 1"
+    assert report["selected_records"] == 0 and report["excluded_quarantined_records"] == 0
 
 
 def test_known_sheet_of_another_kind_is_rejected_even_when_empty(tmp_path: Path) -> None:

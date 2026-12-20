@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import io
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,10 @@ class HistoricalRecordRejectedError(KindMismatchError):
 
 class UnknownSheetError(ValueError):
     """The requested sheet is not part of the import batch (for example a typo)."""
+
+
+class AbsentDatasetError(ValueError):
+    """The requested dataset kind was not imported in this batch at all."""
 
 
 class ExportBlockedError(ValueError):
@@ -170,6 +175,88 @@ def write_export(path: Path, data: bytes, report: dict[str, Any]) -> Path:
     return report_path
 
 
+@dataclass(frozen=True)
+class ExportSelection:
+    """What a request selects, before strict validation."""
+
+    kind: Kind
+    sheet: str | None
+    records: list[dict[str, Any]]  # staged records to export
+    excluded_quarantined: list[str]  # Import Record IDs of quarantined records not exported
+
+    @property
+    def selected(self) -> int:
+        return len(self.records) + len(self.excluded_quarantined)
+
+    def counts(self) -> dict[str, Any]:
+        return {
+            "scope": {"kind": self.kind.value, "sheet": self.sheet},
+            "selected_records": self.selected,
+            "exported_records": len(self.records),
+            "excluded_quarantined_records": len(self.excluded_quarantined),
+            "excluded_quarantined_import_record_ids": list(self.excluded_quarantined),
+        }
+
+
+def select_for_export(
+    staged: Sequence[dict[str, Any]],
+    quarantined: Sequence[dict[str, Any]],
+    kind: Kind,
+    sheet: str | None,
+    known_sheets: Mapping[str, str],
+) -> ExportSelection:
+    """Resolve a request against the manifest and count what quarantine excludes.
+
+    Raises UnknownSheetError (sheet not in batch), AbsentDatasetError (kind not
+    in batch) or KindMismatchError (sheet of another kind).
+    """
+    records = select_records(staged, kind, sheet, known_sheets)
+    excluded = [
+        r["import_record_id"]
+        for r in quarantined
+        if r["kind"] == kind.value and (sheet is None or r["sheet"] == sheet)
+    ]
+    return ExportSelection(kind, sheet, records, excluded)
+
+
+def export_selection(
+    selection: ExportSelection,
+    legacy_snapshot: bool = False,
+    bom: bool = False,
+    contract: Contract = CONTRACT,
+) -> tuple[bytes, dict[str, Any]]:
+    """Export a selection. Quarantined records are never exported.
+
+    Blocked (ExportBlockedError) when the selection has records but every one
+    of them is quarantined, in strict and legacy-snapshot mode alike: a
+    header-only file would misrepresent the dataset. A genuinely empty
+    imported sheet or dataset (no records at all) exports a header-only CSV.
+    """
+    counts = selection.counts()
+    if selection.selected and not selection.records:
+        report = {
+            "schema": "water_alloc.export_report/1",
+            "kind": selection.kind.value,
+            "legacy_snapshot": legacy_snapshot,
+            "strict_validation": "not run",
+            **counts,
+        }
+        raise ExportBlockedError(
+            f"all {selection.selected} selected record(s) are quarantined; nothing to export, "
+            "nothing written",
+            report,
+        )
+    try:
+        data, report = export_records(
+            selection.kind, selection.records, legacy_snapshot, bom, contract
+        )
+    except ExportBlockedError as exc:
+        exc.report.update(counts)
+        raise
+    report.update(counts)
+    return data, report
+
+
 def select_records(
     records: Sequence[dict[str, Any]],
     kind: Kind,
@@ -179,8 +266,9 @@ def select_records(
     """Select records for an export. A named sheet must belong to the requested kind.
 
     ``known_sheets`` (sheet -> kind, from the import manifest) distinguishes a
-    mistyped sheet, which raises UnknownSheetError, from a known sheet that
-    legitimately has no staged records, which yields an empty selection.
+    mistyped sheet (UnknownSheetError) or a kind that was never imported
+    (AbsentDatasetError) from a known sheet or kind that legitimately has no
+    staged records, which yields an empty selection.
     """
     if sheet is not None and known_sheets is not None:
         if sheet not in known_sheets:
@@ -195,6 +283,11 @@ def select_records(
                     "logged only and never enter the Rule Register"
                 )
             raise KindMismatchError(f"sheet {sheet!r} is a {declared} sheet, not {kind.value}")
+    if sheet is None and known_sheets is not None and kind.value not in known_sheets.values():
+        raise AbsentDatasetError(
+            f"no {kind.value} input in this import batch; imported kinds: "
+            f"{sorted(set(known_sheets.values()))}"
+        )
     if sheet is not None:
         chosen = [r for r in records if r["sheet"] == sheet]
         require_kind(chosen, kind)
