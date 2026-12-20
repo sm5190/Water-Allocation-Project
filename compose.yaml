@@ -1,0 +1,63 @@
+# Local PostgreSQL for M1a (development and disposable integration tests).
+#
+# Passwords come from a local env file OUTSIDE the repository and outside synced
+# folders, for example:
+#   docker compose --env-file "$HOME/.config/walloc/pg.env" up -d db
+#   docker compose --env-file "$HOME/.config/walloc/pg.env" --profile test up -d db-test
+# See docs/m1a-storage.md. Nothing here contains a credential.
+#
+# Both services listen on loopback only. `db` keeps data in a named Docker volume
+# (never a bind mount into the project tree). `db-test` keeps data in tmpfs and is
+# destroyed with its container.
+
+name: walloc
+
+x-postgres: &postgres
+  # postgres:16 (16.16), pinned by digest.
+  image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U wa_superuser -d postgres"]
+    interval: 2s
+    timeout: 3s
+    retries: 30
+
+# Shared by both services. The test administrator's password is NOT here.
+x-postgres-env: &postgres-env
+  POSTGRES_USER: wa_superuser
+  POSTGRES_PASSWORD: ${WA_PG_SUPERUSER_PASSWORD:?set WA_PG_SUPERUSER_PASSWORD in your local env file}
+  POSTGRES_DB: postgres
+  POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+  WA_OWNER_PASSWORD: ${WA_PG_OWNER_PASSWORD:?set WA_PG_OWNER_PASSWORD}
+  WA_APP_PASSWORD: ${WA_PG_APP_PASSWORD:?set WA_PG_APP_PASSWORD}
+
+services:
+  # Development: shared roles only. Never mounts deploy/postgres/initdb-test and
+  # never receives WA_PG_TEST_ADMIN_PASSWORD, so it has no test administrator.
+  db:
+    <<: *postgres
+    environment:
+      <<: *postgres-env
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - walloc_pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/initdb/10-walloc-roles.sh:/docker-entrypoint-initdb.d/10-walloc-roles.sh:ro
+
+  # Disposable integration-test server: shared roles plus the test administrator.
+  # The password may be left unset for `db`; db-test's init script fails without it.
+  db-test:
+    <<: *postgres
+    profiles: ["test"]
+    environment:
+      <<: *postgres-env
+      WA_TEST_ADMIN_PASSWORD: ${WA_PG_TEST_ADMIN_PASSWORD:-}
+    ports:
+      - "127.0.0.1:55433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ./deploy/postgres/initdb/10-walloc-roles.sh:/docker-entrypoint-initdb.d/10-walloc-roles.sh:ro
+      - ./deploy/postgres/initdb-test/20-walloc-test-admin.sh:/docker-entrypoint-initdb.d/20-walloc-test-admin.sh:ro
+
+volumes:
+  walloc_pgdata:

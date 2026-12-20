@@ -1,4 +1,26 @@
-# M1 database migration strategy (plan only — not implemented in M0)
+# M1 database migration strategy
+
+> **Status (M1a):** M1a is implemented; see [`m1a-storage.md`](m1a-storage.md),
+> which governs where this plan differs. The M0-era plan below made four
+> statements that are **retracted**:
+>
+> 1. *A global `import_record_id` primary key.* Wrong: one physical row is read
+>    by many batches. `import_record` is keyed by the occurrence
+>    `(batch_id, record_id)`.
+> 2. *`INSERT … ON CONFLICT DO NOTHING` for idempotence.* Wrong: it silently
+>    accepts a different artifact set under the same batch ID. M1a takes a
+>    per-batch advisory lock, compares artifact fingerprints, replays exact
+>    copies and rejects every variant with a recorded attempt.
+> 3. *Data rollback by deleting a batch with cascades.* Wrong: import tables are
+>    append-only (triggers and grants) and no foreign key cascades.
+> 4. *A CHECK forbidding historical rows from being referenced.* Not possible:
+>    CHECK constraints cannot see other tables. M1a uses composite foreign keys
+>    that include `kind` (and `disposition`) instead, and CHECKs, not native
+>    enums.
+>
+> Reconciliation storage moves to M1b (computed from database rows, with
+> disposition and normalized values compared separately).
+
 
 M0 writes immutable, deterministic staging artifacts. M1 introduces PostgreSQL
 with versioned Alembic migrations and loads those artifacts without changing

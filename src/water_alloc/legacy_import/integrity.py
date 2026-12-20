@@ -21,8 +21,10 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 
 from water_alloc.canonical import sha256_bytes
@@ -198,8 +200,61 @@ def _check_records(
             seen.add(record_id)
 
 
+@dataclass(frozen=True)
+class VerifiedStaging:
+    """Everything verify_staging checked, kept from one bounded read per artifact.
+
+    ``artifacts`` holds the exact verified bytes (including ``artifacts.sha256``);
+    later stages must use these bytes and never reopen the staging directory.
+    The parsed structures are derived from the same bytes and must be treated
+    as read-only.
+    """
+
+    batch_id: str
+    manifest: dict[str, Any]
+    profile: dict[str, Any]
+    staged: tuple[dict[str, Any], ...]
+    quarantined: tuple[dict[str, Any], ...]
+    sheets: dict[str, str]
+    artifacts: Mapping[str, bytes]
+
+    @property
+    def fingerprint(self) -> str:
+        """SHA-256 of ``artifacts.sha256``, which covers every artifact digest."""
+        return sha256_bytes(self.artifacts[CHECKSUM_FILE])
+
+
+DEFAULT_MAX_ARTIFACT_BYTES = 1 << 30
+
+
+def _read_bounded(path: Path, limit: int) -> bytes:
+    """Read the whole file once, failing as soon as it exceeds ``limit`` bytes.
+
+    Reads in chunks: ``read(limit + 1)`` would preallocate the full limit.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"{path.name} exceeds the {limit}-byte artifact limit")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def verify_staging(staging_dir: Path) -> StagingSnapshot:
     """Verify an import output directory and return its records, or raise."""
+    full = verify_staging_full(staging_dir)
+    return StagingSnapshot(
+        full.batch_id, full.manifest, list(full.staged), list(full.quarantined), full.sheets
+    )
+
+
+def verify_staging_full(
+    staging_dir: Path, max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES
+) -> VerifiedStaging:
+    """verify_staging, also returning the verified bytes and the parsed profile."""
     det_dir = staging_dir / DETERMINISTIC
     if not det_dir.is_dir():
         raise _fail(staging_dir, f"no {DETERMINISTIC}/ directory (not an import output)")
@@ -208,7 +263,10 @@ def verify_staging(staging_dir: Path) -> StagingSnapshot:
     for name in (*ARTIFACT_NAMES, CHECKSUM_FILE):
         path = det_dir / name
         if path.is_file():
-            raw[name] = path.read_bytes()
+            try:
+                raw[name] = _read_bounded(path, max_artifact_bytes)
+            except ValueError as exc:
+                raise _fail(staging_dir, str(exc)) from exc
         else:
             missing.append(name)
     if missing:
@@ -227,4 +285,12 @@ def verify_staging(staging_dir: Path) -> StagingSnapshot:
         _check_records(manifest, sheets, staged, quarantined)
     except ValueError as exc:
         raise _fail(staging_dir, str(exc)) from exc
-    return StagingSnapshot(str(manifest["import_batch_id"]), manifest, staged, quarantined, sheets)
+    return VerifiedStaging(
+        batch_id=str(manifest["import_batch_id"]),
+        manifest=manifest,
+        profile=profile,
+        staged=tuple(staged),
+        quarantined=tuple(quarantined),
+        sheets=sheets,
+        artifacts=MappingProxyType(dict(raw)),
+    )

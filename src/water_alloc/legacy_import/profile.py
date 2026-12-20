@@ -187,6 +187,16 @@ def _encoding_loss_profile(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def issue_counts(records: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """Issue counts by code and severity, as written to profile.json."""
+    return _issue_counts(records)
+
+
+def encoding_loss_profile(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """The possible_evidence_encoding_loss section, as written to profile.json."""
+    return _encoding_loss_profile(records)
+
+
 def _rule_id_profile(records: list[dict[str, Any]]) -> dict[str, Any]:
     within: dict[str, dict[str, int]] = defaultdict(dict)
     sheets_by_id: dict[str, set[str]] = defaultdict(set)
