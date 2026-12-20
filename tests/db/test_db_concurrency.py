@@ -6,10 +6,6 @@ COMMIT, confirmed precommit abort, unreachable database).
 
 from __future__ import annotations
 
-import json
-import os
-import subprocess
-import sys
 import threading
 import time
 from collections.abc import Callable
@@ -17,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import sqlalchemy as sa
 from sqlalchemy import event
 
 from water_alloc.db.loader import (
@@ -28,15 +23,14 @@ from water_alloc.db.loader import (
     load_snapshot,
 )
 from water_alloc.db.settings import make_engine
-from water_alloc.legacy_import.integrity import VerifiedStaging
 
 from db.dbfixtures import derived_synthetic_rules, snapshot, stage
 from db.pgharness import PgDatabase
 from db.tcpproxy import Proxy
+from db.workers import Worker, dates_snapshot, proxied, wait_until
 from synthetic import rule_row, rules_csv, sibling_rows
 
 ACTOR = "concurrency-tester"
-WORKER = Path(__file__).with_name("load_worker.py")
 BATCH_TABLES = (
     "import_batch",
     "import_artifact",
@@ -101,53 +95,9 @@ def test_concurrent_loads_of_one_batch_commit_exactly_once(db: PgDatabase, tmp_p
     assert duplicates == 0
 
 
-class _Worker:
-    """A loader subprocess paused at a fault stage."""
-
-    def __init__(
-        self, db: PgDatabase, staging: Path, control: Path, stage: str, index: int
-    ) -> None:
-        control.mkdir(parents=True, exist_ok=True)
-        self.control = control
-        env = dict(os.environ)
-        env["WA_TEST_WORKER_URL"] = db.url("app").render_as_string(hide_password=False)
-        src = Path(__file__).resolve().parents[2] / "src"
-        env["PYTHONPATH"] = os.pathsep.join([str(src), env.get("PYTHONPATH", "")])
-        self.process = subprocess.Popen(
-            [sys.executable, str(WORKER), str(staging), stage, str(index), str(control)],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        deadline = time.monotonic() + 60
-        while not (control / "ready").exists():
-            if self.process.poll() is not None:
-                raise AssertionError(
-                    self.process.stderr.read().decode() if self.process.stderr else ""
-                )
-            if time.monotonic() > deadline:
-                self.process.kill()
-                raise AssertionError("worker never reached its pause point")
-            time.sleep(0.05)
-        self.backend_pid = int((control / "ready").read_text(encoding="utf-8"))
-
-    def release(self) -> dict[str, Any]:
-        (self.control / "continue").write_text("go", encoding="utf-8")
-        self.process.wait(timeout=60)
-        return json.loads((self.control / "result.json").read_text(encoding="utf-8"))
-
-
-def _wait_until(predicate: Callable[[], bool], timeout: float = 20) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not reached in time")
-        time.sleep(0.05)
-
-
 def test_second_loader_waits_on_the_batch_lock_then_replays(db: PgDatabase, tmp_path: Path) -> None:
     out = stage(tmp_path, derived_synthetic_rules(), out="w")
-    worker = _Worker(db, out, tmp_path / "ctl", "locked", 0)
+    worker = Worker(db, out, tmp_path / "ctl", "locked", 0)
     results: list[str] = []
     waiter = make_engine(db.url("app"), "walloc-test-waiter")
     thread = threading.Thread(
@@ -163,7 +113,7 @@ def test_second_loader_waits_on_the_batch_lock_then_replays(db: PgDatabase, tmp_
             )
         )
 
-    _wait_until(waiting_on_advisory)
+    wait_until(waiting_on_advisory)
     assert db.counts()["import_batch"] == 0
     first = worker.release()
     thread.join(timeout=60)
@@ -174,7 +124,7 @@ def test_second_loader_waits_on_the_batch_lock_then_replays(db: PgDatabase, tmp_
 
 def test_lock_wait_is_bounded(db: PgDatabase, tmp_path: Path) -> None:
     out = stage(tmp_path, derived_synthetic_rules(), out="lt")
-    worker = _Worker(db, out, tmp_path / "ctl", "locked", 0)
+    worker = Worker(db, out, tmp_path / "ctl", "locked", 0)
     try:
         started = time.monotonic()
         with pytest.raises(LoadError) as info:
@@ -238,7 +188,7 @@ def test_killed_loader_process_leaves_zero_rows_and_rerun_inserts(
     db: PgDatabase, tmp_path: Path
 ) -> None:
     out = stage(tmp_path, rules_csv(sibling_rows()), out="k")
-    worker = _Worker(db, out, tmp_path / "ctl", "records", 0)  # 500 of 682 rows inserted
+    worker = Worker(db, out, tmp_path / "ctl", "records", 0)  # 500 of 682 rows inserted
     in_flight = db.cluster.activity(
         "SELECT state FROM pg_stat_activity WHERE pid = :pid", pid=worker.backend_pid
     )
@@ -246,7 +196,7 @@ def test_killed_loader_process_leaves_zero_rows_and_rerun_inserts(
     assert db.counts()["import_record"] == 0  # uncommitted rows are invisible
     worker.process.kill()
     worker.process.wait(timeout=30)
-    _wait_until(
+    wait_until(
         lambda: (
             not db.cluster.activity(
                 "SELECT count(*) FROM pg_stat_activity WHERE pid = :pid", pid=worker.backend_pid
@@ -273,6 +223,7 @@ def test_terminated_backend_rolls_back_and_failure_is_recorded(
         cursor.execute("SELECT pg_backend_pid()")
         pids.append(int(cursor.fetchone()[0]))
         cursor.close()
+        dbapi_connection.rollback()  # leave the connection idle, as the pool would
 
     def fault(name: str, number: int) -> None:
         if (name, number) == ("records", 0):
@@ -289,27 +240,15 @@ def test_terminated_backend_rolls_back_and_failure_is_recorded(
 
 
 # --- brief case 5: unknown commit outcomes ---------------------------------------------------
-def _proxied(db: PgDatabase, proxy: Proxy) -> sa.Engine:
-    url = db.url("app")
-    port = proxy.start()
-    return make_engine(
-        url.set(host="127.0.0.1", port=port, query={"sslmode": "disable"}), "walloc-test-proxied"
-    )
-
-
-def _snap(tmp_path: Path, out: str) -> VerifiedStaging:
-    return snapshot(stage(tmp_path, derived_synthetic_rules(), out=out))
-
-
 def test_lost_acknowledgement_after_commit_is_confirmed_as_inserted(
     db: PgDatabase, tmp_path: Path
 ) -> None:
     url = db.url("app")
     proxy = Proxy(str(url.host), int(url.port or 5432), mode="drop_after_commit")
-    engine = _proxied(db, proxy)
+    engine = proxied(db, proxy)
     try:
         result = load_snapshot(
-            engine, _snap(tmp_path, "ack"), ACTOR, recovery_engine=db.engine("app")
+            engine, dates_snapshot(tmp_path, "ack"), ACTOR, recovery_engine=db.engine("app")
         )
     finally:
         proxy.stop()
@@ -329,8 +268,8 @@ def test_precommit_abort_is_confirmed_and_recorded_as_failed(
 ) -> None:
     url = db.url("app")
     proxy = Proxy(str(url.host), int(url.port or 5432), mode="drop_before_commit")
-    engine = _proxied(db, proxy)
-    snap = _snap(tmp_path, "pre")
+    engine = proxied(db, proxy)
+    snap = dates_snapshot(tmp_path, "pre")
     try:
         with pytest.raises(LoadError) as info:
             load_snapshot(engine, snap, ACTOR, recovery_engine=db.engine("app"))
@@ -357,8 +296,8 @@ def test_unreachable_after_lost_acknowledgement_reports_outcome_unknown(
 ) -> None:
     url = db.url("app")
     proxy = Proxy(str(url.host), int(url.port or 5432), mode="drop_after_commit", refuse_after=True)
-    engine = _proxied(db, proxy)
-    snap = _snap(tmp_path, "unk")
+    engine = proxied(db, proxy)
+    snap = dates_snapshot(tmp_path, "unk")
     try:
         with pytest.raises(OutcomeUnknownError) as info:
             load_snapshot(engine, snap, ACTOR)  # recovery goes through the dead proxy too

@@ -66,6 +66,18 @@ AUDIT_ACTIONS = (
     "import.outcome_confirmed",
 )
 
+# Rows of these tables may only be inserted by the transaction that created their
+# batch (or, for preserved conflict artifacts, their rejected_conflict attempt).
+SEALED_TABLES = (
+    "import_artifact",
+    "import_file",
+    "import_rejected_input",
+    "import_record",
+    "import_issue",
+    "crosswalk_proposal",
+    "import_attempt_artifact",
+)
+
 # Every table is append-only: rows are inserted once and never updated or deleted.
 APPEND_ONLY_TABLES = (
     "import_attempt",
@@ -114,6 +126,9 @@ import_attempt = sa.Table(
     sa.Column("tool_version", sa.Text(), nullable=False),
     sa.Column("trace_id", _uuid(), nullable=False),
     sa.Column("recorded_at", sa.DateTime(timezone=True), nullable=False, server_default=_now()),
+    # Stamped by trigger (0004): the transaction that created the row; seals its children.
+    sa.Column("created_txid", sa.BigInteger(), nullable=False),
+    sa.CheckConstraint("created_txid > 0", name="ck_import_attempt_created_txid"),
     sa.CheckConstraint(_in("outcome", OUTCOMES), name="ck_import_attempt_outcome"),
     sa.CheckConstraint(
         f"conflict_class IS NULL OR {_in('conflict_class', CONFLICT_CLASSES)}",
@@ -213,6 +228,9 @@ import_batch = sa.Table(
     sa.Column("load_attempt_id", _uuid(), nullable=False),
     sa.Column("load_outcome", sa.Text(), nullable=False),
     sa.Column("loaded_at", sa.DateTime(timezone=True), nullable=False, server_default=_now()),
+    # Stamped by trigger (0004): the transaction that created the batch; seals its children.
+    sa.Column("created_txid", sa.BigInteger(), nullable=False),
+    sa.CheckConstraint("created_txid > 0", name="ck_import_batch_created_txid"),
     sa.CheckConstraint(f"artifact_fingerprint {HEX64}", name="ck_import_batch_fingerprint"),
     sa.CheckConstraint(f"manifest_sha256 {HEX64}", name="ck_import_batch_manifest_sha"),
     sa.CheckConstraint(f"contract_sha256 {HEX64}", name="ck_import_batch_contract_sha"),

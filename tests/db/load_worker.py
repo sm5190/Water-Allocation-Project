@@ -36,6 +36,7 @@ def main() -> int:
         cursor.execute("SELECT pg_backend_pid()")
         pids.append(int(cursor.fetchone()[0]))
         cursor.close()
+        dbapi_connection.rollback()  # type: ignore[attr-defined]  # leave it idle, as the pool would
 
     def fault(name: str, number: int) -> None:
         if (name, number) == (stage, index):

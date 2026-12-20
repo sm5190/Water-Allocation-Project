@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -10,13 +11,14 @@ from sqlalchemy import exc as sa_exc
 
 from water_alloc.contracts.model import Kind
 from water_alloc.db import migrate
-from water_alloc.db.loader import LoadError, load_snapshot
-from water_alloc.db.schema import APPEND_ONLY_TABLES
+from water_alloc.db.loader import LoadError, _Context, _insert_attempt, _insert_batch, load_snapshot
+from water_alloc.db.plan import build_load_plan
+from water_alloc.db.schema import APPEND_ONLY_TABLES, SEALED_TABLES
 
 from db.dbfixtures import derived_synthetic_rules, snapshot, stage
 from db.pgharness import HarnessRefusedError, PgCluster, PgDatabase
 
-HEAD = "0003_crosswalk_proposal"
+HEAD = "0004_batch_sealing"
 
 
 def test_upgrade_downgrade_upgrade_and_no_drift(empty_db: PgDatabase) -> None:
@@ -25,7 +27,7 @@ def test_upgrade_downgrade_upgrade_and_no_drift(empty_db: PgDatabase) -> None:
     migrate.upgrade(url)
     assert migrate.current_revision(url) == HEAD
     migrate.check(url)
-    for step in ("0002_import_core", "0001_attempts_audit", "base"):
+    for step in ("0003_crosswalk_proposal", "0002_import_core", "0001_attempts_audit", "base"):
         migrate.downgrade(url, step)
         assert migrate.current_revision(url) == (None if step == "base" else step)
     tables = empty_db.scalar(
@@ -70,7 +72,8 @@ def test_schema_uses_c_collation_utf8_and_named_checks(db: PgDatabase) -> None:
         "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'walloc' "
         "AND NOT t.tgisinternal"
     )
-    assert triggers == 2 * len(APPEND_ONLY_TABLES)
+    # append-only (2 per table) + sealing (1 per sealed table) + creator stamps (2)
+    assert triggers == 2 * len(APPEND_ONLY_TABLES) + len(SEALED_TABLES) + 2
 
 
 # --- scenario 13: roles and immutability -----------------------------------------------------
@@ -153,6 +156,39 @@ def _any_column(table: str) -> str:
 
 
 # --- scenario 14: constraints reject impossible rows -------------------------------------------
+# Since migration 0004 a committed batch is sealed: any later child INSERT fails with 23001
+# before CHECK, unique and foreign-key checks run (tests/db/test_db_sealing.py). Child-row
+# constraints are therefore exercised inside the transaction that creates the batch, where
+# they are the only line of defence. Each statement runs in its own savepoint.
+SqlState = Callable[[str], "str | None"]
+
+
+@pytest.fixture
+def open_batch(db: PgDatabase, tmp_path: Path) -> Iterator[SqlState]:
+    plan = build_load_plan(snapshot(stage(tmp_path, derived_synthetic_rules(), out="open")))
+    conn = db.engine("owner").connect()
+    tx = conn.begin()
+    ctx = _Context("constraint-tester", None)
+    _insert_attempt(conn, ctx, "inserted", batch_id=plan.batch_id, fingerprint=plan.fingerprint)
+    _insert_batch(conn, plan, ctx, None)
+
+    def sqlstate(sql: str) -> str | None:
+        savepoint = conn.begin_nested()
+        try:
+            conn.execute(sa.text(sql))
+        except sa_exc.DBAPIError as exc:
+            savepoint.rollback()
+            return getattr(exc.orig, "sqlstate", None)
+        savepoint.rollback()
+        return None
+
+    try:
+        yield sqlstate
+    finally:
+        tx.rollback()
+        conn.close()
+
+
 def _batch(db: PgDatabase) -> str:
     return str(db.scalar("SELECT batch_id FROM walloc.import_batch"))
 
@@ -186,9 +222,9 @@ def _copy_record(overrides: str, where: str = "") -> str:
         ("projection_complete=false; record_id=gen_random_uuid(); ordinal=55", "23514"),
     ],
 )
-def test_record_constraints(loaded: PgDatabase, overrides: str, sqlstate: str) -> None:
+def test_record_constraints(open_batch: SqlState, overrides: str, sqlstate: str) -> None:
     sql = _copy_record(overrides, "WHERE disposition = 'staged'")
-    assert _sqlstate(loaded.engine("owner"), sql) == sqlstate
+    assert open_batch(sql) == sqlstate
 
 
 @pytest.mark.parametrize(
@@ -212,7 +248,8 @@ def test_record_constraints(loaded: PgDatabase, overrides: str, sqlstate: str) -
             "23514",
         ),
         (
-            "INSERT INTO walloc.import_artifact SELECT gen_random_uuid(), name, repeat('0', 64), "
+            # CHECK runs before the unique index, so a wrong digest is caught as such.
+            "INSERT INTO walloc.import_artifact SELECT batch_id, name, repeat('0', 64), "
             "size_bytes, content FROM walloc.import_artifact LIMIT 1",
             "23514",
         ),
@@ -223,6 +260,28 @@ def test_record_constraints(loaded: PgDatabase, overrides: str, sqlstate: str) -
             "projection_complete, unrepresentable_columns FROM walloc.crosswalk_proposal LIMIT 1",
             "23514",
         ),
+        (
+            "INSERT INTO walloc.import_rejected_input (batch_id, sheet) "
+            "SELECT gen_random_uuid(), 'x' FROM walloc.import_batch LIMIT 1",
+            "23503",  # child of a batch that does not exist
+        ),
+    ],
+    ids=[
+        "bad-severity",
+        "issue-without-record",
+        "unknown-artifact",
+        "artifact-digest-mismatch",
+        "crosswalk-on-historical",
+        "child-of-missing-batch",
+    ],
+)
+def test_child_constraints(open_batch: SqlState, sql: str, sqlstate: str) -> None:
+    assert open_batch(sql) == sqlstate
+
+
+@pytest.mark.parametrize(
+    ("sql", "sqlstate"),
+    [
         (
             "INSERT INTO walloc.import_attempt (attempt_id, outcome, claimed_batch_id, "
             "artifact_fingerprint, diagnostics, actor_label, actor_authenticated, tool_version, "
@@ -243,18 +302,9 @@ def test_record_constraints(loaded: PgDatabase, overrides: str, sqlstate: str) -
             "23514",  # authenticated actors do not exist in M1a
         ),
     ],
-    ids=[
-        "bad-severity",
-        "issue-without-record",
-        "unknown-artifact",
-        "artifact-digest-mismatch",
-        "crosswalk-on-historical",
-        "second-insert-attempt",
-        "blank-actor",
-        "authenticated-actor",
-    ],
+    ids=["second-insert-attempt", "blank-actor", "authenticated-actor"],
 )
-def test_other_constraints(loaded: PgDatabase, sql: str, sqlstate: str) -> None:
+def test_attempt_constraints(loaded: PgDatabase, sql: str, sqlstate: str) -> None:
     assert _sqlstate(loaded.engine("owner"), sql) == sqlstate
 
 
