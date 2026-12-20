@@ -15,10 +15,19 @@ batch of the supported contract:
 * per-sheet totals, padding ranges, ordinal coverage, issue counts and the
   encoding-loss review list match profile.json;
 * crosswalk_proposed.csv equals what M0's crosswalk builder produces for the
-  same records (missing, extra or repeated rows are rejected).
+  same records (missing, extra or repeated rows are rejected);
+* every deterministic reading recomputes with M0's own code: for each parsed
+  record, the issues, normalized values, legacy keys and disposition are
+  derived again from its cells, fields and extra values, the header profile
+  and the declared date format (``record_findings`` and ``apply_batch_checks``),
+  and must match exactly; fields and extra values must partition the cells.
 
-The original CSV bytes are not part of staging, so their digests are carried
-as claims (``source_file_sha256``) and are never "revalidated" here.
+Internal consistency is not source authenticity. The original CSV bytes are not
+part of staging, so what only they could prove is carried as a claim and never
+"revalidated": file digests (``source_file_sha256``), per-record byte digests
+and locations, the raw cells themselves, header labels beyond the profile, and
+the free-text reason of a malformed fragment. A coherent forgery of those
+claims passes; anything derived from them by M0 code does not.
 """
 
 from __future__ import annotations
@@ -32,15 +41,15 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from water_alloc.canonical import canonical_json, sha256_bytes, sha256_text
-from water_alloc.contracts.model import CONTRACT, Contract
-from water_alloc.contracts.validation import ISSUE_CATEGORY
+from water_alloc.contracts.model import CONTRACT, Contract, Kind
+from water_alloc.contracts.validation import ISSUE_CATEGORY, apply_batch_checks, make_issue
 from water_alloc.db.projection import Projection, representable
 from water_alloc.db.schema import ARTIFACT_FILES, SEVERITIES
 from water_alloc.identity import import_batch_id, import_record_id
 from water_alloc.legacy_import.crosswalk import COLUMNS, build_crosswalk, render_crosswalk
 from water_alloc.legacy_import.integrity import VerifiedStaging
 from water_alloc.legacy_import.profile import encoding_loss_profile, issue_counts
-from water_alloc.legacy_import.stager import RECORD_SCHEMA
+from water_alloc.legacy_import.stager import LEGACY_KEY_FIELDS, RECORD_SCHEMA, record_findings
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _ISSUE_KEYS = {"category", "code", "severity", "field", "detail"}
@@ -413,6 +422,156 @@ def _check_profile(
     return files
 
 
+# --- deterministic readings ---------------------------------------------------------------
+_OVERFLOW = re.compile(r"^__overflow_([1-9][0-9]*)$")
+
+
+def _header_shape(
+    entry: dict[str, Any], kind: Kind, contract: Contract
+) -> tuple[int, list[str], list[str], bool] | None:
+    """(width, missing fields, unexpected labels in column order, kind mismatch) or None."""
+    header = entry.get("header")
+    codes = {i["code"] for i in cast(list[dict[str, Any]], entry["file_issues"])}
+    if header is None:
+        if "no_header" not in codes:
+            raise _inconsistent("header_profile_inconsistent", "headerless file lacks no_header")
+        return None
+    header = _dict(header, "profile header")
+    mapped = _int(header.get("mapped"), "header mapped")
+    missing = [_str(m, "missing header") for m in _list(header.get("missing"), "header missing")]
+    unexpected = [
+        _str(u, "unexpected header") for u in _list(header.get("unexpected"), "header unexpected")
+    ]
+    headers = list(contract.headers(kind))
+    if (
+        len(set(missing)) != len(missing)
+        or not set(missing) <= set(headers)
+        or mapped + len(missing) != len(headers)
+    ):
+        raise _inconsistent("header_profile_inconsistent", "header mapped/missing do not add up")
+    try:
+        matches = Kind(_str(header.get("matches_kind"), "header matches_kind"))
+    except ValueError as exc:
+        raise _inconsistent("header_profile_inconsistent", "unknown header kind") from exc
+    mismatch = matches is not kind
+    if mismatch != ("kind_header_mismatch" in codes):
+        raise _inconsistent(
+            "header_profile_inconsistent", "kind_header_mismatch does not follow from the header"
+        )
+    return mapped + len(unexpected), missing, unexpected, mismatch
+
+
+def _ordered_extra(
+    extra: dict[str, Any], cells: list[str], width: int, unexpected: list[str], where: str
+) -> dict[str, str]:
+    """Extra values in M0's column order; rejects keys that cannot have come from M0."""
+    labels = list(dict.fromkeys(unexpected))
+    overflow_expected = {f"__overflow_{p + 1}" for p in range(width, len(cells))}
+    named = [k for k in extra if not _OVERFLOW.match(k) or k in labels]
+    overflow = [k for k in extra if k not in named]
+    if (
+        not all(isinstance(v, str) for v in extra.values())
+        or not set(named) <= set(labels)
+        or set(overflow) != overflow_expected
+        or (len(cells) >= width and set(named) != set(labels))
+    ):
+        raise _inconsistent(
+            "field_mapping_inconsistent", f"{where} extra keys do not fit its header"
+        )
+    ordered = {label: cast(str, extra[label]) for label in labels if label in extra}
+    for key in sorted(overflow, key=lambda k: int(k.rsplit("_", 1)[1])):
+        ordered[key] = cast(str, extra[key])
+    return ordered
+
+
+def _check_readings(
+    inputs: list[dict[str, Any]],
+    files: list[dict[str, Any]],
+    records: Sequence[dict[str, Any]],
+    contract: Contract,
+) -> None:
+    """Recompute every deterministic reading with M0's own code and compare exactly."""
+    sheets: dict[str, tuple[Kind, str | None, tuple[int, list[str], list[str], bool] | None]] = {}
+    for item, entry in zip(inputs, files, strict=True):
+        try:
+            kind = Kind(item["kind"])
+        except ValueError as exc:
+            raise _unsupported("kind_unsupported", f"unknown kind {item['kind']!r}") from exc
+        sheets[item["sheet"]] = (
+            kind,
+            item.get("date_format"),
+            _header_shape(entry, kind, contract),
+        )
+
+    candidates: list[dict[str, Any]] = []
+    normalized: list[dict[str, Any]] = []
+    for number, record in enumerate(records, start=1):
+        where = f"record {number} ({record['import_record_id']})"
+        kind, date_format, shape = sheets[record["sheet"]]
+        if record["kind"] != kind.value:
+            raise _inconsistent("kind_mismatch", f"{where} kind differs from its file")
+        if record["fields"] is None:
+            issues = cast(list[dict[str, Any]], record["issues"])
+            detail = issues[0]["detail"] if len(issues) == 1 else None
+            if (
+                not isinstance(detail, str)
+                or issues[0] != make_issue("csv_parse_error", "legacy", None, detail).to_json()
+                or (shape is None and detail != "file has no header")
+            ):
+                raise _inconsistent("issue_mismatch", f"{where} fragment issues are not M0's")
+            candidates.append({**record, "issues": list(issues)})
+            normalized.append({})
+            continue
+        if shape is None:
+            raise _inconsistent("record_shape_invalid", f"{where} is parsed in a headerless file")
+        width, missing, unexpected, mismatch = shape
+        cells = cast(list[str], record["raw_cells"])
+        fields = cast(dict[str, Any], record["fields"])
+        extra = cast(dict[str, Any], record["extra"])
+        headers = list(contract.headers(kind))
+        present = [v for v in fields.values() if v is not None]
+        if (
+            set(fields) != set(headers)
+            or not all(v is None or isinstance(v, str) for v in fields.values())
+            or any(fields[name] is not None for name in missing)
+            or (len(cells) >= width and len(present) != len(headers) - len(missing))
+        ):
+            raise _inconsistent(
+                "field_mapping_inconsistent", f"{where} fields do not fit its header"
+            )
+        ordered = _ordered_extra(extra, cells, width, unexpected, where)
+        fields = {name: fields[name] for name in headers}
+        if len(set(unexpected)) == len(unexpected) and Counter(cells) != Counter(
+            [*present, *ordered.values()]
+        ):
+            raise _inconsistent(
+                "field_mapping_inconsistent", f"{where} fields and extra do not partition its cells"
+            )
+        try:
+            issues, values = record_findings(
+                kind, cells, width, fields, ordered, "legacy", mismatch, contract, date_format
+            )
+        except ValueError as exc:
+            raise _unsupported("date_format_unsupported", f"{where}: {exc}") from exc
+        legacy = {name: fields.get(name) for name in LEGACY_KEY_FIELDS[kind]}
+        if record["legacy_keys"] != legacy:
+            raise _inconsistent("legacy_keys_mismatch", f"{where} legacy keys do not recompute")
+        candidates.append({**record, "issues": [i.to_json() for i in issues]})
+        normalized.append(values)
+
+    apply_batch_checks(candidates, "legacy")
+    for record, candidate, values in zip(records, candidates, normalized, strict=True):
+        where = f"record {record['import_record_id']}"
+        if record["normalized"] != values:
+            raise _inconsistent(
+                "normalized_mismatch", f"{where} normalized values do not recompute"
+            )
+        if record["issues"] != candidate["issues"]:
+            raise _inconsistent("issue_mismatch", f"{where} issues do not recompute")
+        if record["disposition"] != candidate["disposition"]:
+            raise _inconsistent("disposition_mismatch", f"{where} disposition does not recompute")
+
+
 # --- plan -----------------------------------------------------------------------------------
 def build_load_plan(snap: VerifiedStaging, contract: Contract = CONTRACT) -> LoadPlan:
     """Check the snapshot and build every row to insert, or raise SnapshotRejectedError."""
@@ -437,6 +596,7 @@ def build_load_plan(snap: VerifiedStaging, contract: Contract = CONTRACT) -> Loa
 
     files = _check_profile(snap, inputs, all_records, contract)
     crosswalk = _check_crosswalk(snap.artifacts["crosswalk_proposed.csv"], all_records)
+    _check_readings(inputs, files, all_records, contract)
 
     rejected_entries = [
         _dict(e, "rejected input") for e in _list(snap.manifest.get("rejected_inputs"), "rejected")

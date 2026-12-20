@@ -239,12 +239,14 @@ def test_same_batch_with_different_records_is_a_content_conflict(
     load_snapshot(app, snapshot(stage(tmp_path, data, out="a")), ACTOR)
     variant = stage(tmp_path, data, out="b")
 
-    # Same IDs, digests, dispositions and counts; only an issue's free-text detail differs,
-    # as a different tool build might word it. Every plan check passes.
-    def reword(records: list[dict[str, Any]]) -> None:
-        records[0]["issues"][0]["detail"] += " (reworded)"
+    # Same IDs, content, readings, dispositions and counts; only a source-derived claim the
+    # snapshot cannot prove (a record's byte digest) differs, as another reader version
+    # might produce. Every plan check passes. (A reworded issue detail used to serve here;
+    # since M1A-005 issues are recomputed and such a variant is rejected as inconsistent.)
+    def redigest(records: list[dict[str, Any]]) -> None:
+        records[0]["record_sha256"] = "e" * 64
 
-    edit_jsonl(variant, "quarantine.jsonl", reword)
+    edit_jsonl(variant, "quarantine.jsonl", redigest)
     with pytest.raises(LoadError) as info:
         load_snapshot(app, snapshot(variant), ACTOR)
     assert (info.value.outcome, info.value.conflict_class) == ("rejected_conflict", "content")
