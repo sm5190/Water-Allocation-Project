@@ -1,13 +1,26 @@
 #!/bin/sh
-# Provision M1a roles on first container start (runs once per data directory).
-# Passwords arrive as container environment variables from a local env file;
-# psql receives them as variables, so they never appear in a command line.
+# Provision the M1a roles on first container start (runs once per data directory).
+# Mounted by BOTH services (development `db` and disposable `db-test`). It never
+# creates the test administrator; that lives in ../initdb-test/ and is mounted
+# only into `db-test`.
+#
+# Credentials: passwords arrive as container environment variables from a local
+# env file. psql reads them with \getenv, so they never appear in a process
+# argument list; :'var' quotes them as SQL literals. The session turns off
+# statement logging so a failing statement cannot write a password to the server
+# log, and VERBOSITY terse keeps psql from echoing statement text on errors.
+# Never add `set -x` here.
 set -eu
+: "${WA_OWNER_PASSWORD:?WA_OWNER_PASSWORD is not set}"
+: "${WA_APP_PASSWORD:?WA_APP_PASSWORD is not set}"
 
-psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres \
-    -v owner_pw="$WA_OWNER_PASSWORD" \
-    -v app_pw="$WA_APP_PASSWORD" \
-    -v admin_pw="$WA_TEST_ADMIN_PASSWORD" <<'SQL'
+psql -v ON_ERROR_STOP=1 --no-psqlrc --username "$POSTGRES_USER" --dbname postgres <<'SQL'
+\set VERBOSITY terse
+SET log_min_error_statement = 'panic';
+SET log_statement = 'none';
+\getenv owner_pw WA_OWNER_PASSWORD
+\getenv app_pw WA_APP_PASSWORD
+
 -- Group role holding runtime privileges (SELECT, INSERT on walloc tables).
 CREATE ROLE walloc_runtime NOLOGIN;
 
@@ -16,12 +29,6 @@ CREATE ROLE wa_owner LOGIN PASSWORD :'owner_pw';
 
 -- Runtime loader: may only read and append.
 CREATE ROLE wa_app LOGIN PASSWORD :'app_pw' IN ROLE walloc_runtime;
-
--- Disposable-test administrator: creates, clones and drops wa_test_* databases
--- and may observe and terminate their sessions (statistics only, no table data).
--- Cannot connect to or drop wa_dev.
-CREATE ROLE wa_test_admin LOGIN CREATEDB PASSWORD :'admin_pw';
-GRANT pg_signal_backend, pg_read_all_stats TO wa_test_admin;
 
 -- Development database, owned by the migration owner.
 CREATE DATABASE wa_dev OWNER wa_owner;

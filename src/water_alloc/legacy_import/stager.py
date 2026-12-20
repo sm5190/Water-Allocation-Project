@@ -218,16 +218,6 @@ def _record(
     kind_mismatch: bool,
     contract: Contract,
 ) -> dict[str, Any]:
-    issues: list[Issue] = []
-    if len(cells) < width:
-        detail = f"{len(cells)} cells for {width} header columns; missing cells left absent"
-        issues.append(make_issue("cell_count_short", mode, None, detail))
-    elif len(cells) > width:
-        overflow = cells[width:]
-        code = "trailing_blank_cells" if all(c == "" for c in overflow) else "cell_count_long"
-        detail = f"{len(cells)} cells for {width} header columns; overflow preserved in extra"
-        issues.append(make_issue(code, mode, None, detail))
-
     fields: dict[str, str | None] = {}
     for name in contract.headers(spec.kind):
         position = header.positions.get(name)
@@ -238,24 +228,17 @@ def _record(
             extra[label] = cells[position]
     for position in range(width, len(cells)):
         extra[f"__overflow_{position + 1}"] = cells[position]
-    for label, value in extra.items():
-        if value.strip():
-            if not label.startswith("__overflow_"):
-                detail = "value in a column outside the contract; preserved"
-                issues.append(make_issue("unexpected_column_value", mode, label, detail))
-            if is_formula_like(value):
-                detail = "starts like a spreadsheet expression; preserved unchanged"
-                issues.append(make_issue("formula_like", mode, label, detail))
-
-    if kind_mismatch:
-        detail = f"header does not belong to {spec.kind.value}; record not validated as one"
-        issues.append(make_issue("kind_header_mismatch", mode, None, detail))
-        normalized: dict[str, Any] = {}
-    else:
-        field_issues, normalized = validate_record(
-            spec.kind, fields, mode, contract, spec.date_format
-        )
-        issues.extend(field_issues)
+    issues, normalized = record_findings(
+        spec.kind,
+        cells,
+        width,
+        fields,
+        extra,
+        mode,
+        kind_mismatch,
+        contract,
+        spec.date_format,
+    )
 
     record = _base_record(spec, decoded, raw)
     key_fields = LEGACY_KEY_FIELDS[spec.kind]
@@ -275,6 +258,50 @@ def _record(
         record["persistent_rule_uuid"] = None
     record["disposition"] = disposition(record)
     return record
+
+
+def record_findings(
+    kind: Kind,
+    cells: list[str],
+    width: int,
+    fields: dict[str, str | None],
+    extra: dict[str, str],
+    mode: Mode,
+    kind_mismatch: bool,
+    contract: Contract = CONTRACT,
+    date_format: str | None = None,
+) -> tuple[list[Issue], dict[str, Any]]:
+    """Per-record issues and normalized values of a parsed record, before batch checks.
+
+    A pure function of the record's cells, mapped fields and extra values (in
+    column order), the header width, the declared reading and the contract. M1
+    reuses it to recompute and check the deterministic parts of a snapshot.
+    """
+    issues: list[Issue] = []
+    if len(cells) < width:
+        detail = f"{len(cells)} cells for {width} header columns; missing cells left absent"
+        issues.append(make_issue("cell_count_short", mode, None, detail))
+    elif len(cells) > width:
+        overflow = cells[width:]
+        code = "trailing_blank_cells" if all(c == "" for c in overflow) else "cell_count_long"
+        detail = f"{len(cells)} cells for {width} header columns; overflow preserved in extra"
+        issues.append(make_issue(code, mode, None, detail))
+    for label, value in extra.items():
+        if value.strip():
+            if not label.startswith("__overflow_"):
+                detail = "value in a column outside the contract; preserved"
+                issues.append(make_issue("unexpected_column_value", mode, label, detail))
+            if is_formula_like(value):
+                detail = "starts like a spreadsheet expression; preserved unchanged"
+                issues.append(make_issue("formula_like", mode, label, detail))
+
+    if kind_mismatch:
+        detail = f"header does not belong to {kind.value}; record not validated as one"
+        issues.append(make_issue("kind_header_mismatch", mode, None, detail))
+        return issues, {}
+    field_issues, normalized = validate_record(kind, fields, mode, contract, date_format)
+    issues.extend(field_issues)
+    return issues, normalized
 
 
 def disposition(record: dict[str, Any]) -> str:
